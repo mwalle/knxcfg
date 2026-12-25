@@ -22,6 +22,7 @@ use knx_transport::cemi::{self, tpci};
 use knx_transport::mgmt::{self, Connection};
 use knx_transport::{CemiFrame, Transport};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Data octets per `A_Memory_Write` in a standard frame: 15 TPDU octets
@@ -212,7 +213,23 @@ const LOAD_STATE_TIMEOUT: Duration = Duration::from_secs(30);
 /// procedure expects (`03_05_01 §4.23.2.4`), and every memory write is read
 /// back, as ETS does for a device without `PID_DEVICE_CONTROL`. `log` gets a
 /// line per step.
-pub fn execute(t: &mut dyn Transport, plan: &[DownloadStep], dst: u16, mask: u16, log: &mut dyn FnMut(&str)) -> Result<()> {
+///
+/// `report` gets each step's number (from 1, as in the plan) and what was
+/// done. `cancel` is checked before each step: once set, the connection is
+/// closed and the download fails with [`Cancelled`].
+pub fn execute(
+    t: &mut dyn Transport,
+    plan: &[DownloadStep],
+    dst: u16,
+    mask: u16,
+    report: &mut dyn FnMut(usize, &str),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut log = |line: &str| {
+        let (n, text) = split_step(line);
+        report(n, text)
+    };
+    let log = &mut log;
     let Some((DownloadStep::Connect, rest)) = plan.split_first() else {
         bail!("the download plan does not start with Connect");
     };
@@ -225,6 +242,10 @@ pub fn execute(t: &mut dyn Transport, plan: &[DownloadStep], dst: u16, mask: u16
     let mut loaded = HashMap::new();
     for (i, step) in rest.iter().enumerate() {
         let n = i + 2;
+        if cancel.load(Ordering::Relaxed) {
+            let _ = c.close();
+            return Err(Cancelled { step: n }.into());
+        }
         // The connection ends with Disconnect or Restart; only delays may
         // follow.
         let finished = || rest[i + 1..].iter().all(|s| matches!(s, DownloadStep::Disconnect | DownloadStep::Delay { .. }));
@@ -247,6 +268,33 @@ pub fn execute(t: &mut dyn Transport, plan: &[DownloadStep], dst: u16, mask: u16
         }
     }
     c.close()
+}
+
+/// The download was cancelled before step `step`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled {
+    pub step: usize,
+}
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cancelled before step {}; the device is not fully loaded, download it again", self.step)
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// `" 12 memory …"` → `(12, "memory …")`: the step lines below put the
+/// step number first, right-aligned in three columns.
+fn split_step(line: &str) -> (usize, &str) {
+    let trimmed = line.trim_start();
+    match trimmed.split_once(' ') {
+        Some((n, rest)) => match n.parse() {
+            Ok(n) => (n, rest),
+            Err(_) => (0, line),
+        },
+        None => (0, line),
+    }
 }
 
 /// One step; `loaded` holds the values of [`DownloadStep::ReadProp`] by
@@ -463,6 +511,150 @@ pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
 }
 
+/// A device's download, built from the project: the image, the plan and
+/// the result of decoding the image again.
+pub struct Prepared {
+    pub device: crate::device::OpenDevice,
+    pub image: knx_prod::device_image::DeviceImage,
+    pub plan: Vec<DownloadStep>,
+    pub kind: knx_prod::DownloadKind,
+    /// Where decoding the image does not give the configuration back
+    /// (encoder and decoder disagree); a download with any is not sent.
+    pub inconsistencies: Vec<String>,
+}
+
+impl Prepared {
+    pub fn steps(&self) -> usize {
+        self.plan.len()
+    }
+}
+
+/// Build the download of device `ia`.
+pub fn prepare(
+    dir: &std::path::Path,
+    project: &knx_core::Project,
+    ia: knx_core::IndividualAddress,
+    knxprod_override: Option<&std::path::Path>,
+    partial: bool,
+) -> Result<Prepared> {
+    let device = crate::device::OpenDevice::open(dir, project, ia, knxprod_override)?;
+    let ap = &device.ap;
+    let values = device.values();
+    let links = device.links();
+    let ev = knx_prod::Evaluation::new(ap, &values);
+    if !ev.unknown_keys.is_empty() {
+        bail!(
+            "{ia} has values for parameters that {} does not define:\n  {}",
+            ap.id,
+            ev.unknown_keys.iter().map(|k| knx_prod::eval::short_key(ap, k)).collect::<Vec<_>>().join("\n  ")
+        );
+    }
+    let format = device.knxprod.table_format(ap)?;
+    let image = if format == knx_prod::tables::TableFormat::Coupler {
+        let filter = project.coupler_filter(ia).iter().map(|ga| ga.to_u16()).collect();
+        knx_prod::build_coupler_image(&ev, &filter)?
+    } else {
+        knx_prod::device_image::build_device_image_with(&ev, format, &links, &device.overrides())?
+    };
+    let kind = if partial { knx_prod::DownloadKind::Partial } else { knx_prod::DownloadKind::Full };
+    let master = if ap.load_procedure_style == "MergedProcedure" { Some(device.knxprod.master_data()?) } else { None };
+    let plan = knx_prod::download_plan(&ev, &image, master.as_ref(), kind)?;
+
+    // Decode the image again and compare with the evaluated configuration.
+    // This checks that encoder and decoder agree on placements and widths;
+    // it cannot show that the bytes are what ETS writes (that needs a
+    // comparison with an ETS download).
+    let decoded = knx_prod::read_back_device(&ev, &image)?;
+    let mut inconsistencies = Vec::new();
+    for (id, value) in &decoded.parameters {
+        let expected = ev.value(id).unwrap_or_default();
+        if !knx_prod::memory::same_value(expected, value) {
+            inconsistencies.push(format!("param {id}: evaluated {expected} != decoded {value}"));
+        }
+    }
+    let mut expected_links: Vec<(u16, u16)> = image.links.iter().map(|l| (l.asap, l.ga)).collect();
+    let mut decoded_links: Vec<(u16, u16)> = decoded.links.iter().map(|l| (l.asap, l.ga)).collect();
+    expected_links.sort_unstable();
+    expected_links.dedup();
+    decoded_links.sort_unstable();
+    if expected_links != decoded_links {
+        inconsistencies.push(format!("links differ: {expected_links:?} != {decoded_links:?}"));
+    }
+    drop(ev);
+    Ok(Prepared { device, image, plan, kind, inconsistencies })
+}
+
+/// Send a prepared download over `t`. Refused when the image does not
+/// decode to the configuration.
+pub fn send(
+    t: &mut dyn Transport,
+    prepared: &Prepared,
+    report: &mut dyn FnMut(usize, &str),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if !prepared.inconsistencies.is_empty() {
+        bail!("not sent: the image does not decode to the configuration");
+    }
+    let mask = prepared.device.mask()?;
+    execute(t, &prepared.plan, prepared.device.device_ref.ia.to_u16(), mask, report, cancel)
+}
+
+/// A one-line description of a plan step.
+pub fn describe_step(step: &DownloadStep) -> String {
+    use DownloadStep as S;
+    let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let lsm = |o: &knx_prod::Object| match o {
+        knx_prod::Object::Index(i) => format!("LsmIdx={i}"),
+        other => other.to_string(),
+    };
+    match step {
+        S::Connect => "Connect".into(),
+        S::Disconnect => "Disconnect".into(),
+        S::Restart => "Restart".into(),
+        S::CompareProp { obj_idx, prop_id, inline_data } => {
+            format!("CompareProp ObjIdx={obj_idx} PropId={prop_id} Data={}", hex(inline_data))
+        }
+        S::Unload { object } => format!("Unload {}", lsm(object)),
+        S::Load { object } => format!("Load {}", lsm(object)),
+        S::LoadCompleted { object } => format!("LoadCompleted {}", lsm(object)),
+        S::AbsSegment { lsm_idx, seg_type, address, size, access, mem_type, seg_flags, data } => format!(
+            "AbsSegment LsmIdx={lsm_idx} SegType={seg_type} Address=0x{address:04x} Size={size} \
+             Access={access} MemType={mem_type} SegFlags={seg_flags} ({})",
+            if data.is_empty() { "allocate only".to_string() } else { format!("write {} bytes", data.len()) }
+        ),
+        S::TaskSegment { lsm_idx, address, pei_type, app_id } => format!(
+            "TaskSegment LsmIdx={lsm_idx} Address=0x{address:04x} PeiType={pei_type} AppId={}",
+            hex(app_id)
+        ),
+        S::RelSegment { lsm_idx, size, mode, fill } => {
+            format!("RelSegment LsmIdx={lsm_idx} Size={size} Mode={mode} Fill={fill}")
+        }
+        S::WriteRelMem { obj_idx, offset, data, verify } => format!(
+            "WriteRelMem ObjIdx={obj_idx} Offset={offset} Size={} Verify={verify}",
+            data.len()
+        ),
+        S::WriteProp { object, prop_id, data, verify } => {
+            format!("WriteProp {object} PropId={prop_id} Data={} Verify={verify}", hex(data))
+        }
+        S::WriteMem { address, data, verify } => {
+            format!("WriteMem Address=0x{address:04x} Size={} Verify={verify}", data.len())
+        }
+        S::WriteFilterTable { address, data, verify, cleared } => format!(
+            "WriteFilterTable Address=0x{address:04x} Size={} Verify={verify} ({} group addresses passed{})",
+            data.len(),
+            data.iter().map(|b| b.count_ones()).sum::<u32>(),
+            if *cleared { ", only non-zero octets written" } else { "" }
+        ),
+        S::ClearFilterTable { object } => format!("ClearFilterTable {object}"),
+        S::ReadProp { obj_idx, prop_id } => format!("ReadProp ObjIdx={obj_idx} PropId={prop_id}"),
+        S::CompareLoadedProp { obj_idx, prop_id } => {
+            format!("CompareProp ObjIdx={obj_idx} PropId={prop_id} with the value read before")
+        }
+        S::Delay { ms } => format!("Delay {ms} ms"),
+        S::MapError { original, mapped } => format!("MapError {original} -> {mapped}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +812,7 @@ mod live_tests {
         });
         let result = {
             let mut ip = IpTransport::connect(addr).unwrap();
-            execute(&mut ip, plan, dst, mask, &mut |_| {})
+            execute(&mut ip, plan, dst, mask, &mut |_, _| {}, &AtomicBool::new(false))
         };
         tx.send(Input::Command("quit".into())).unwrap();
         let mut server = t.join().unwrap();

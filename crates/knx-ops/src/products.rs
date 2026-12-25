@@ -15,7 +15,9 @@
 //! `--global` for the global store).
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The global product-store directory (auto-scanned).
 pub fn global_store_dir() -> PathBuf {
@@ -46,7 +48,8 @@ pub fn record_path(project: &Path, file: &Path) -> String {
 }
 
 /// Copy knxprod files into a store directory (global or project vendor).
-pub fn import_files(files: &[PathBuf], dest: &Path) -> Result<()> {
+/// `imported` gets each file's new path once it is copied.
+pub fn import_files(files: &[PathBuf], dest: &Path, imported: &mut dyn FnMut(&Path)) -> Result<()> {
     std::fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
     for f in files {
         let name = f
@@ -61,7 +64,7 @@ pub fn import_files(files: &[PathBuf], dest: &Path) -> Result<()> {
         }
         std::fs::copy(f, &dst)
             .with_context(|| format!("copying {} to {}", f.display(), dst.display()))?;
-        println!("Imported {}", dst.display());
+        imported(&dst);
     }
     Ok(())
 }
@@ -157,9 +160,54 @@ fn find_in_dir(dir: &Path, h2p: &str) -> Result<Option<PathBuf>> {
 
 /// Whether a knxprod file's catalog contains the given Hardware2ProgramRefId.
 fn provides(path: &Path, h2p: &str) -> Result<bool> {
-    let kp = knx_prod::KnxProd::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let kp = open(path)?;
     Ok(kp
         .products
         .iter()
         .any(|p| p.hardware2program_ref_id.as_deref() == Some(h2p)))
+}
+
+/// A knxprod file, parsed once per process and kept while the file is
+/// unchanged (by length and modification time), so a long-running caller
+/// such as `knxcfg rpc` does not parse it again for every request.
+pub fn open(path: &Path) -> Result<Arc<knx_prod::KnxProd>> {
+    let key = cache_key(path)?;
+    if let Some(kp) = cache().lock().unwrap().knxprods.get(&key) {
+        return Ok(kp.clone());
+    }
+    let kp = Arc::new(knx_prod::KnxProd::open(path).with_context(|| format!("reading {}", path.display()))?);
+    cache().lock().unwrap().knxprods.insert(key, kp.clone());
+    Ok(kp)
+}
+
+/// The application program `h2p` resolves to in a knxprod file, cached as
+/// [`open`] caches the file.
+pub fn application(path: &Path, h2p: &str) -> Result<Arc<knx_prod::ApplicationProgram>> {
+    let key = (cache_key(path)?, h2p.to_string());
+    if let Some(ap) = cache().lock().unwrap().applications.get(&key) {
+        return Ok(ap.clone());
+    }
+    let kp = open(path)?;
+    let ap = Arc::new(kp.application_program(h2p).with_context(|| format!("resolving {h2p}"))?);
+    cache().lock().unwrap().applications.insert(key, ap.clone());
+    Ok(ap)
+}
+
+type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+
+#[derive(Default)]
+struct Cache {
+    knxprods: HashMap<CacheKey, Arc<knx_prod::KnxProd>>,
+    applications: HashMap<(CacheKey, String), Arc<knx_prod::ApplicationProgram>>,
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cache_key(path: &Path) -> Result<CacheKey> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok((path, meta.len(), meta.modified().ok()))
 }

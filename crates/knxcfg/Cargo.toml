@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 knx-core = { path = "../knx-core" }
 knx-store = { path = "../knx-store" }
+knx-ops = { path = "../knx-ops" }
 knx-prod = { path = "../knx-prod" }
 knx-proj = { path = "../knx-proj" }
 knx-transport = { path = "../knx-transport" }

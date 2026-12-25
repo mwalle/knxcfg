@@ -550,6 +550,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "knx-ops"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "knx-core",
+ "knx-form",
+ "knx-prod",
+ "knx-proj",
+ "knx-sim",
+ "knx-store",
+ "knx-transport",
+ "serde",
+ "serde_yaml",
+]
+
+[[package]]
 name = "knx-prod"
 version = "0.1.0"
 dependencies = [
@@ -615,6 +631,7 @@ dependencies = [
  "crossterm",
  "knx-core",
  "knx-form",
+ "knx-ops",
  "knx-prod",
  "knx-proj",
  "knx-sim",

@@ -2,17 +2,14 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use knx_core::{
-    Area, DeviceInstance, DeviceRef, GroupAddress, GroupAddressEntry, GroupObjectLink, ObjectSettings, Priority,
-    IndividualAddress, Line, ParameterValue,
-};
+use knx_core::IndividualAddress;
+use knx_ops::project::{self, Store};
+use knx_ops::{device, download, exchange, products as product_store, readback};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 mod bus;
-mod download;
 mod ets_sign;
-mod product_store;
-mod readback;
 mod tui;
 
 #[derive(Parser)]
@@ -285,7 +282,7 @@ fn main() -> Result<()> {
                 let dir = resolve_project(project.as_deref())?;
                 product_store::vendor_dir(&dir)
             };
-            product_store::import_files(&files, &dest)
+            product_store::import_files(&files, &dest, &mut |p| println!("Imported {}", p.display()))
         }
         Cmd::Catalog { file } => {
             let project_dir = discover_project(project.as_deref());
@@ -441,88 +438,25 @@ fn cmd_init(dir: &PathBuf) -> Result<()> {
     if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         bail!("{} is not empty", dir.display());
     }
-    let project = knx_core::Project::default();
-    knx_store::save(dir, &project)?;
+    knx_store::init(dir, &knx_core::Project::default())?;
     println!("Created empty project in {}", dir.display());
     Ok(())
 }
 
 fn cmd_import(dir: &Path, file: &Path, force: bool) -> Result<()> {
-    let existing = knx_store::load(dir)?;
-    if !force
-        && !(existing.topology.is_empty() && existing.groups.is_empty() && existing.devices.is_empty())
-    {
-        bail!(
-            "{} is not empty; use --force to replace its contents with the import",
-            dir.display()
-        );
-    }
-
-    let proj = knx_proj::ProjectFile::open(file)?;
-
-    // Unpack what the product store does not have before converting, so the
-    // recorded paths and later commands find the same files.
-    let vendor = product_store::vendor_dir(dir);
-    let mut extracted = std::collections::BTreeSet::new();
-    for h2p in proj.hardware_refs() {
-        if product_store::find(&h2p, Some(dir))?.is_some() {
-            continue;
-        }
-        let manufacturer = h2p.split('_').next().unwrap_or_default().to_string();
-        if !extracted.insert(manufacturer.clone()) {
-            continue;
-        }
-        std::fs::create_dir_all(&vendor)?;
-        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-        let dest = vendor.join(format!("{stem}-{manufacturer}.knxprod"));
-        proj.extract_product(&manufacturer, &dest)
-            .with_context(|| format!("no knxprod in the store provides {h2p}"))?;
-        println!("Unpacked product data to {}", dest.display());
-    }
-
-    let imported = proj.convert(|h2p| {
-        let path = product_store::resolve(h2p, Some(dir), None, None)?;
-        let kp = knx_prod::KnxProd::open(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let name = kp
-            .products
-            .iter()
-            .find(|p| p.hardware2program_ref_id.as_deref() == Some(h2p))
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        let application = kp.application_program(h2p).with_context(|| format!("resolving {h2p}"))?;
-        let table_format = kp.table_format(&application).map_err(|e| format!("{e:#}"));
-        Ok(knx_proj::ResolvedProduct {
-            application,
-            table_format,
-            name,
-            knxprod: Some(product_store::record_path(dir, &path)),
-        })
+    let imported = exchange::import(&Store::new(dir), file, force, &mut |p| {
+        println!("Unpacked product data to {}", p.display())
     })?;
-
-    knx_store::save(dir, &imported.project)?;
-
-    let links: usize = imported.project.devices.iter().map(|d| d.links.len()).sum();
     println!(
-        "Imported \"{}\": {} device(s), {} group address(es), {links} link(s)",
-        imported.project.meta.name,
-        imported.project.devices.len(),
-        imported.project.groups.len(),
+        "Imported \"{}\": {} device(s), {} group address(es), {} link(s)",
+        imported.name, imported.devices, imported.groups, imported.links
     );
-    let objects: usize = imported.checks.iter().map(|c| c.compared_objects).sum();
-    let arguments: usize = imported.checks.iter().map(|c| c.compared_arguments).sum();
-    let differing = imported
-        .checks
-        .iter()
-        .filter(|c| !c.visibility_mismatches.is_empty() || !c.argument_mismatches.is_empty())
-        .count();
-    let unbuilt = imported.checks.iter().filter(|c| c.image_error.is_some()).count();
     println!(
-        "Compared with ETS: {objects} group object(s), {arguments} module argument(s); \
-         {differing} device(s) differ"
+        "Compared with ETS: {} group object(s), {} module argument(s); {} device(s) differ",
+        imported.compared_objects, imported.compared_arguments, imported.differing
     );
-    if unbuilt > 0 {
-        println!("{unbuilt} device(s) have no download image, see the warnings");
+    if imported.unbuilt > 0 {
+        println!("{} device(s) have no download image, see the warnings", imported.unbuilt);
     }
     print_warnings(&imported.warnings);
     println!(
@@ -533,8 +467,9 @@ fn cmd_import(dir: &Path, file: &Path, force: bool) -> Result<()> {
 }
 
 fn cmd_list(dir: &Path) -> Result<()> {
-    let project = knx_store::load(dir)
-        .with_context(|| format!("loading project from {}", dir.display()))?;
+    let project = knx_store::read(dir)
+        .with_context(|| format!("loading project from {}", dir.display()))?
+        .project;
     println!("Project: {} (format v{})", project.meta.name, project.meta.format_version);
 
     println!("\nTopology:");
@@ -935,33 +870,11 @@ fn cmd_download(
     send: Option<Option<&Path>>,
 ) -> Result<()> {
     let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let project = knx_store::load(dir)?;
-    let device = open_device(dir, &project, ia, knxprod_override)?;
-    let ap = &device.ap;
+    let project = knx_store::read(dir)?.project;
+    let prepared = download::prepare(dir, &project, ia, knxprod_override, partial)?;
+    let image = &prepared.image;
 
-    let values = device.values();
-    let links = device.links();
-    let ev = knx_prod::Evaluation::new(ap, &values);
-    if !ev.unknown_keys.is_empty() {
-        bail!(
-            "{ia} has values for parameters that {} does not define:\n  {}",
-            ap.id,
-            ev.unknown_keys
-                .iter()
-                .map(|k| knx_prod::eval::short_key(ap, k))
-                .collect::<Vec<_>>()
-                .join("\n  ")
-        );
-    }
-    let format = device.knxprod.table_format(ap)?;
-    let image = if format == knx_prod::tables::TableFormat::Coupler {
-        let filter = project.coupler_filter(ia).iter().map(|ga| ga.to_u16()).collect();
-        knx_prod::build_coupler_image(&ev, &filter)?
-    } else {
-        knx_prod::device_image::build_device_image_with(&ev, format, &links, &device.overrides())?
-    };
-
-    println!("Download image for {ia} ({})", device.device_ref.name);
+    println!("Download image for {ia} ({})", prepared.device.device_ref.name);
     print_warnings(&image.warnings);
     println!("{} segment(s):", image.segments.len());
     for seg in &image.segments {
@@ -1003,51 +916,21 @@ fn cmd_download(
         }
     }
 
-    let kind = if partial {
-        knx_prod::DownloadKind::Partial
-    } else {
-        knx_prod::DownloadKind::Full
-    };
-    let master = if ap.load_procedure_style == "MergedProcedure" {
-        Some(device.knxprod.master_data()?)
-    } else {
-        None
-    };
-    let plan = knx_prod::download_plan(&ev, &image, master.as_ref(), kind)?;
-    println!("\nDownload plan ({} step(s), {kind:?}):", plan.len());
-    for step in &plan {
-        println!("  {}", describe_step(step));
+    println!("\nDownload plan ({} step(s), {:?}):", prepared.plan.len(), prepared.kind);
+    for step in &prepared.plan {
+        println!("  {}", download::describe_step(step));
     }
-
-    // Decode the image again and compare with the evaluated configuration.
-    // This checks that encoder and decoder agree on placements and widths;
-    // it cannot show that the bytes are what ETS writes (that needs a
-    // comparison with an ETS download).
-    let decoded = knx_prod::read_back_device(&ev, &image)?;
-    let mut diffs = 0usize;
-    for (id, value) in &decoded.parameters {
-        let expected = ev.value(id).unwrap_or_default();
-        if !knx_prod::memory::same_value(expected, value) {
-            println!("  param {id}: evaluated {expected} != decoded {value}");
-            diffs += 1;
-        }
+    for line in &prepared.inconsistencies {
+        println!("  {line}");
     }
-    let mut expected_links: Vec<(u16, u16)> = image.links.iter().map(|l| (l.asap, l.ga)).collect();
-    let mut decoded_links: Vec<(u16, u16)> = decoded.links.iter().map(|l| (l.asap, l.ga)).collect();
-    expected_links.sort_unstable();
-    expected_links.dedup();
-    decoded_links.sort_unstable();
-    if expected_links != decoded_links {
-        println!("  links differ: {expected_links:?} != {decoded_links:?}");
-        diffs += 1;
-    }
+    let diffs = prepared.inconsistencies.len();
     println!(
         "\nEncoder/decoder consistency: {}",
         if diffs == 0 { "OK".to_string() } else { format!("{diffs} difference(s)") }
     );
 
     if show_frames {
-        let frames = download::plan_to_frames(&plan, ia.to_u16())?;
+        let frames = download::plan_to_frames(&prepared.plan, ia.to_u16())?;
         println!("\nEncoded cEMI frames ({}):", frames.len());
         for (i, f) in frames.iter().enumerate() {
             let hex: Vec<String> = f.encode().iter().map(|b| format!("{b:02x}")).collect();
@@ -1062,304 +945,67 @@ fn cmd_download(
     if diffs != 0 {
         bail!("not sent: the image does not decode to the configuration");
     }
-    let mask = ap
-        .mask_version
-        .strip_prefix("MV-")
-        .and_then(|m| u16::from_str_radix(m, 16).ok())
-        .with_context(|| format!("bad mask version {:?}", ap.mask_version))?;
+    prepared.device.mask()?;
     println!("\nSending to {ia}:");
-    let mut t = bus::open(interface)?;
-    download::execute(&mut *t, &plan, ia.to_u16(), mask, &mut |line| println!("{line}"))?;
+    let mut t = knx_ops::bus::open(interface)?;
+    download::send(&mut *t, &prepared, &mut |n, text| println!("{n:3} {text}"), &AtomicBool::new(false))?;
     println!("{ia}: download complete");
     Ok(())
 }
 
 fn cmd_read(dir: &Path, ia_str: &str, knxprod_override: Option<&Path>, interface: Option<&Path>, save: bool) -> Result<()> {
     let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let device = open_device(dir, &project, ia, knxprod_override)?;
-    let ap = &device.ap;
-    let format = device.knxprod.table_format(ap)?;
-    let defaults = std::collections::HashMap::new();
-    let ev = knx_prod::Evaluation::new(ap, &defaults);
-    let template = if format == knx_prod::tables::TableFormat::Coupler {
-        knx_prod::build_coupler_image(&ev, &Default::default())?
-    } else {
-        knx_prod::device_image::build_device_image_eval(&ev, format, &[])?
-    };
-    let mask = ap
-        .mask_version
-        .strip_prefix("MV-")
-        .and_then(|m| u16::from_str_radix(m, 16).ok())
-        .with_context(|| format!("bad mask version {:?}", ap.mask_version))?;
-    let app_id = knx_prod::device_image::application_id(ap)?;
-
-    // The absolute segments the download writes in full.
-    let master = if ap.load_procedure_style == "MergedProcedure" { Some(device.knxprod.master_data()?) } else { None };
-    let plan = knx_prod::download_plan(&ev, &template, master.as_ref(), knx_prod::DownloadKind::Full)?;
-    let written: Vec<u32> = plan
-        .iter()
-        .filter_map(|s| match s {
-            knx_prod::DownloadStep::AbsSegment { address, data, .. } if !data.is_empty() => Some(*address),
-            _ => None,
-        })
-        .collect();
-
-    let mut t = bus::open(interface)?;
-    let memory =
-        readback::read_memory(&mut *t, ia.to_u16(), mask, format, &app_id, &template, &written, &mut |l| println!("  {l}"))?;
-    drop(t);
-    let read = knx_prod::device_image::decode_device(ap, format, &memory, &device.values())?;
+    let snapshot = knx_store::read(dir)?;
+    let read = readback::read_device(
+        &mut || knx_ops::bus::open(interface),
+        dir,
+        &snapshot.project,
+        ia,
+        knxprod_override,
+        &mut |l| println!("  {l}"),
+    )?;
     print_warnings(&read.warnings);
-
-    // What was read, in the project's form.
-    let short = |k: &str| knx_prod::eval::short_key(ap, k);
-    let parameters: Vec<ParameterValue> = read
-        .parameters
-        .iter()
-        .map(|(k, v)| ParameterValue { id: short(k), value: serde_yaml::Value::String(v.clone()) })
-        .collect();
-    let links: Vec<GroupObjectLink> = read
-        .links
-        .iter()
-        .map(|l| GroupObjectLink { object_number: l.asap, ga: GroupAddress::from_u16(l.ga), send: l.send })
-        .collect();
-    let objects: Vec<ObjectSettings> = read
-        .overrides
-        .iter()
-        .map(|o| ObjectSettings {
-            object_number: o.asap,
-            communication: o.communicate,
-            read: o.read,
-            write: o.write,
-            transmit: o.transmit,
-            update: o.update,
-            read_on_init: o.read_on_init,
-            priority: o.priority.and_then(|bits| {
-                [Priority::Low, Priority::High, Priority::Alert]
-                    .into_iter()
-                    .find(|p| knx_prod::tables::priority_bits(p.ets_name()) == Some(bits))
-            }),
-            ..Default::default()
-        })
-        .collect();
-    let mut from_device = DeviceInstance { ia, parameters, links, objects };
-    let mut wrapped = knx_core::Project { devices: vec![from_device], ..Default::default() };
-    wrapped.sort();
-    from_device = wrapped.devices.remove(0);
-
-    // The object texts and datapoint types are not in the device.
-    let mut current = device.instance.clone();
-    for o in &mut from_device.objects {
-        if let Some(p) = current.objects.iter().find(|p| p.object_number == o.object_number) {
-            (o.text, o.function_text, o.dpt) = (p.text.clone(), p.function_text.clone(), p.dpt.clone());
-        }
+    if !read.without_memory.is_empty() {
+        println!("Not in the device, taken from the project: {}", read.without_memory.join(", "));
     }
-    for p in &current.objects {
-        if (p.text.is_some() || p.function_text.is_some() || p.dpt.is_some())
-            && !from_device.objects.iter().any(|o| o.object_number == p.object_number)
-        {
-            from_device.objects.push(ObjectSettings {
-                object_number: p.object_number,
-                text: p.text.clone(),
-                function_text: p.function_text.clone(),
-                dpt: p.dpt.clone(),
-                ..Default::default()
-            });
-        }
-    }
-    let mut wrapped = knx_core::Project { devices: vec![from_device, current], ..Default::default() };
-    wrapped.sort();
-    current = wrapped.devices.pop().unwrap();
-    let from_device = wrapped.devices.pop().unwrap();
-
-    let without: Vec<String> = read.without_memory.iter().map(|k| short(k)).collect();
-    if !without.is_empty() {
-        println!("Not in the device, taken from the project: {}", without.join(", "));
-    }
-    if from_device == current {
+    if read.matches() {
         println!("{ia}: the device matches the project");
         return Ok(());
     }
-    let yaml = |d: &DeviceInstance| serde_yaml::to_string(d).unwrap_or_default();
     println!("{ia}: the device differs from the project");
-    print_yaml_diff(&yaml(&current), &yaml(&from_device));
+    for line in read.diff() {
+        println!("  {line}");
+    }
     if save {
-        let dev = project.devices.iter_mut().find(|d| d.ia == ia).ok_or_else(|| anyhow::anyhow!("device {ia} not found"))?;
-        *dev = from_device;
-        project.sort();
-        knx_store::save(dir, &project)?;
+        project::replace_device(&project::store_for_device(dir, &snapshot, ia), read.device)?;
         println!("Saved what was read to devices/{ia}.yaml");
     }
     Ok(())
 }
 
-/// Lines only in `old` with `-`, only in `new` with `+`.
-fn print_yaml_diff(old: &str, new: &str) {
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    for l in &old_lines {
-        if !new_lines.contains(l) {
-            println!("  - {l}");
-        }
-    }
-    for l in &new_lines {
-        if !old_lines.contains(l) {
-            println!("  + {l}");
-        }
-    }
-}
-
-fn cmd_add(
-    dir: &Path,
-    knxprod_path: &Path,
-    h2p: &str,
-    ia_str: &str,
-    name: Option<&str>,
-) -> Result<()> {
-    let ia: IndividualAddress = ia_str
-        .parse()
-        .with_context(|| format!("invalid individual address {ia_str}"))?;
-    if let Some(reason) = ia.reserved_reason() {
-        bail!("{ia} cannot be used for a device: {reason}");
-    }
-
-    let kp = knx_prod::KnxProd::open(knxprod_path)
-        .with_context(|| format!("reading {}", knxprod_path.display()))?;
-    let product = kp
-        .products
-        .iter()
-        .find(|p| p.hardware2program_ref_id.as_deref() == Some(h2p))
-        .ok_or_else(|| anyhow::anyhow!("{h2p} not found in {}", knxprod_path.display()))?;
-
-    let mut project = knx_store::load(dir)?;
-
-    let area = match project.topology.iter_mut().find(|a| a.number == ia.area) {
-        Some(a) => a,
-        None => {
-            project.topology.push(Area {
-                number: ia.area,
-                name: format!("Area {}", ia.area),
-                lines: vec![],
-            });
-            project.topology.last_mut().unwrap()
-        }
-    };
-    let line = match area.lines.iter_mut().find(|l| l.number == ia.line) {
-        Some(l) => l,
-        None => {
-            area.lines.push(Line {
-                number: ia.line,
-                name: format!("Line {}", ia.line),
-                medium: None,
-                description: None,
-                devices: vec![],
-            });
-            area.lines.last_mut().unwrap()
-        }
-    };
-    if line.devices.iter().any(|d| d.ia == ia) {
-        bail!("device {ia} already exists");
-    }
-
-    let dev_name = name.map(str::to_string).unwrap_or_else(|| product.name.clone());
-    line.devices.push(DeviceRef {
-        ia,
-        name: dev_name,
-        hardware: h2p.to_string(),
-        application: None,
-        knxprod: Some(product_store::record_path(dir, knxprod_path)),
-        product: None,
-        description: None,
-        comment: None,
-        serial_number: None,
-    });
-    if !project.devices.iter().any(|d| d.ia == ia) {
-        project.devices.push(DeviceInstance {
-            ia,
-            parameters: vec![],
-            links: vec![],
-            objects: vec![],
-        });
-    }
-
-    project.sort();
-    knx_store::save(dir, &project)?;
-    println!("Added {ia} ({})", product.name);
+fn cmd_add(dir: &Path, knxprod_path: &Path, h2p: &str, ia_str: &str, name: Option<&str>) -> Result<()> {
+    let (ia, product) = project::add_device(&Store::new(dir), knxprod_path, h2p, ia_str, name)?;
+    println!("Added {ia} ({product})");
     Ok(())
 }
 
 fn cmd_rm(dir: &Path, ia_str: &str) -> Result<()> {
-    let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let mut removed = false;
-    for area in &mut project.topology {
-        for line in &mut area.lines {
-            let before = line.devices.len();
-            line.devices.retain(|d| d.ia != ia);
-            removed |= line.devices.len() != before;
-        }
-    }
-    project.devices.retain(|d| d.ia != ia);
-    if !removed {
-        bail!("device {ia} not found");
-    }
-    project.sort();
-    knx_store::save(dir, &project)?;
+    let ia = project::remove_device(&Store::new(dir), ia_str)?;
     println!("Removed {ia}");
     Ok(())
 }
 
 fn cmd_group_add(dir: &Path, ga_str: &str, name: Option<&str>, dpt: Option<&str>) -> Result<()> {
-    let ga: GroupAddress = ga_str.parse().with_context(|| format!("invalid GA {ga_str}"))?;
-    if ga.is_broadcast() {
-        bail!("0/0/0 is the broadcast address and cannot be used as a group address");
-    }
-    let dpt = dpt.map(normalize_dpt).transpose()?;
-    let mut project = knx_store::load(dir)?;
-    if project.groups.iter().any(|g| g.ga == ga) {
-        bail!("group address {ga} already exists");
-    }
-    let name = name.map(str::to_string).unwrap_or_else(|| ga.to_string());
-    project.groups.push(GroupAddressEntry { ga, name, dpt, unfiltered: false, description: None, comment: None });
-    project.sort();
-    knx_store::save(dir, &project)?;
+    let ga = project::add_group(&Store::new(dir), ga_str, name, dpt)?;
     println!("Added group address {ga}");
     Ok(())
 }
 
 fn cmd_group_rm(dir: &Path, ga_str: &str, force: bool) -> Result<()> {
-    let ga: GroupAddress = ga_str.parse().with_context(|| format!("invalid GA {ga_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let before = project.groups.len();
-    project.groups.retain(|g| g.ga != ga);
-    if project.groups.len() == before {
-        bail!("group address {ga} not found");
-    }
-    let users: Vec<String> = project
-        .devices
-        .iter()
-        .flat_map(|d| {
-            d.links
-                .iter()
-                .filter(|l| l.ga == ga)
-                .map(move |l| format!("{} #{}", d.ia, l.object_number))
-        })
-        .collect();
+    let (ga, users) = project::remove_group(&Store::new(dir), ga_str, force)?;
     if !users.is_empty() {
-        if !force {
-            bail!(
-                "{ga} is linked to {}; unlink first or pass --force to remove the links too",
-                users.join(", ")
-            );
-        }
-        for d in &mut project.devices {
-            d.links.retain(|l| l.ga != ga);
-        }
         println!("Removed {} link(s): {}", users.len(), users.join(", "));
     }
-    project.sort();
-    knx_store::save(dir, &project)?;
     println!("Removed group address {ga}");
     Ok(())
 }
@@ -1372,70 +1018,8 @@ fn cmd_link(
     send: bool,
     knxprod_override: Option<&Path>,
 ) -> Result<()> {
-    let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let ga: GroupAddress = ga_str.parse().with_context(|| format!("invalid GA {ga_str}"))?;
-    if ga.is_broadcast() {
-        bail!("0/0/0 is the broadcast address and cannot be linked");
-    }
-    let mut project = knx_store::load(dir)?;
-    let entry = project
-        .groups
-        .iter()
-        .find(|g| g.ga == ga)
-        .ok_or_else(|| anyhow::anyhow!("group address {ga} does not exist; add it with `knxcfg group-add {ga}`"))?
-        .clone();
-
-    let device = open_device(dir, &project, ia, knxprod_override)?;
-    let objects = knx_prod::tables::group_objects(&device.ap);
-    if !objects.iter().any(|(n, _)| *n == object) {
-        bail!(
-            "{} has no group object #{object} (objects: {})",
-            device.ap.name,
-            number_ranges(objects.iter().map(|(n, _)| *n))
-        );
-    }
-    let active = knx_prod::tables::active_group_objects(&device.ap, &device.values());
-    match active.iter().find(|(n, _)| *n == object) {
-        None => eprintln!(
-            "warning: group object #{object} is not active with the current parameters; \
-             the link is kept but not downloaded"
-        ),
-        Some((_, obj)) => {
-            if let Some(ga_dpt) = &entry.dpt {
-                if let Ok(master) = device.knxprod.master_data() {
-                    if master.datapoint(ga_dpt).is_none() {
-                        eprintln!("warning: {ga} has {ga_dpt}, which knx_master.xml does not define");
-                    }
-                }
-                let wanted: Vec<Option<u32>> =
-                    obj.datapoint_type.split_whitespace().map(dpt_main).collect();
-                if !wanted.is_empty() && !wanted.contains(&dpt_main(ga_dpt)) {
-                    eprintln!(
-                        "warning: {ga} has {ga_dpt}, object #{object} expects {}",
-                        obj.datapoint_type
-                    );
-                }
-            }
-        }
-    }
-
-    let dev = project
-        .devices
-        .iter_mut()
-        .find(|d| d.ia == ia)
-        .ok_or_else(|| anyhow::anyhow!("device {ia} not found"))?;
-    if send {
-        for l in dev.links.iter_mut().filter(|l| l.object_number == object) {
-            l.send = false;
-        }
-    }
-    match dev.links.iter_mut().find(|l| l.object_number == object && l.ga == ga) {
-        Some(l) if send => l.send = true,
-        Some(_) => bail!("link {ia} #{object} -> {ga} already exists"),
-        None => dev.links.push(GroupObjectLink { object_number: object, ga, send }),
-    }
-    project.sort();
-    knx_store::save(dir, &project)?;
+    let (ia, ga, warnings) = project::link(&Store::new(dir), ia_str, object, ga_str, send, knxprod_override)?;
+    print_warnings(&warnings.0);
     println!(
         "Linked {ia} object #{object} -> {ga}{}",
         if send { " (sending)" } else { "" }
@@ -1444,21 +1028,7 @@ fn cmd_link(
 }
 
 fn cmd_unlink(dir: &Path, ia_str: &str, object: u16, ga_str: &str) -> Result<()> {
-    let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let ga: GroupAddress = ga_str.parse().with_context(|| format!("invalid GA {ga_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let dev = project
-        .devices
-        .iter_mut()
-        .find(|d| d.ia == ia)
-        .ok_or_else(|| anyhow::anyhow!("device {ia} not found"))?;
-    let before = dev.links.len();
-    dev.links.retain(|l| !(l.object_number == object && l.ga == ga));
-    if dev.links.len() == before {
-        bail!("link {ia} #{object} -> {ga} not found");
-    }
-    project.sort();
-    knx_store::save(dir, &project)?;
+    let (ia, ga) = project::unlink(&Store::new(dir), ia_str, object, ga_str)?;
     println!("Unlinked {ia} object #{object} -> {ga}");
     Ok(())
 }
@@ -1471,78 +1041,9 @@ fn cmd_object_set(
     value: &str,
     knxprod_override: Option<&Path>,
 ) -> Result<()> {
-    let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let device = open_device(dir, &project, ia, knxprod_override)?;
-    let active = knx_prod::tables::active_group_objects(&device.ap, &device.values());
-    let product = match active.into_iter().find(|(n, _)| *n == object) {
-        Some((_, obj)) => obj,
-        None => {
-            let all = knx_prod::tables::group_objects(&device.ap);
-            let Some((_, obj)) = all.iter().find(|(n, _)| *n == object) else {
-                bail!(
-                    "{} has no group object #{object} (objects: {})",
-                    device.ap.name,
-                    number_ranges(all.iter().map(|(n, _)| *n))
-                );
-            };
-            eprintln!("warning: group object #{object} is not active with the current parameters");
-            obj.clone()
-        }
-    };
-
-    let dev = project
-        .devices
-        .iter_mut()
-        .find(|d| d.ia == ia)
-        .ok_or_else(|| anyhow::anyhow!("device {ia} not found"))?;
-    let mut settings = dev
-        .objects
-        .iter()
-        .find(|o| o.object_number == object)
-        .cloned()
-        .unwrap_or(ObjectSettings { object_number: object, ..Default::default() });
-    let flag = |v: &str, product: bool| -> Result<Option<bool>> {
-        let on = match v {
-            "default" => return Ok(None),
-            "on" | "1" | "true" | "enabled" => true,
-            "off" | "0" | "false" | "disabled" => false,
-            _ => bail!("a flag is on, off or default, not {v:?}"),
-        };
-        Ok((on != product).then_some(on))
-    };
-    let f = product.flags;
-    match setting {
-        "communication" => settings.communication = flag(value, f.communicate)?,
-        "read" => settings.read = flag(value, f.read)?,
-        "write" => settings.write = flag(value, f.write)?,
-        "transmit" => settings.transmit = flag(value, f.transmit)?,
-        "update" => settings.update = flag(value, f.update)?,
-        "read-on-init" => settings.read_on_init = flag(value, f.read_on_init)?,
-        "priority" => {
-            settings.priority = match value {
-                "default" => None,
-                v => {
-                    let p: Priority = v.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-                    // A product without a priority sends with Low (ETS).
-                    let product = product.priority.or(knx_prod::tables::priority_bits("Low"));
-                    let bits = knx_prod::tables::priority_bits(p.ets_name());
-                    (bits != product).then_some(p)
-                }
-            }
-        }
-        _ => bail!(
-            "unknown setting {setting:?}: communication, read, write, transmit, update, \
-             read-on-init or priority"
-        ),
-    }
-    dev.objects.retain(|o| o.object_number != object);
-    let stored = !settings.is_empty();
-    if stored {
-        dev.objects.push(settings);
-    }
-    project.sort();
-    knx_store::save(dir, &project)?;
+    let (ia, stored, warnings) =
+        project::set_object(&Store::new(dir), ia_str, object, setting, value, knxprod_override)?;
+    print_warnings(&warnings.0);
     println!(
         "Set {ia} object #{object} {setting} = {value}{}",
         if stored { "" } else { " (the product's settings)" }
@@ -1557,44 +1058,10 @@ fn cmd_device_set(
     value: &str,
     knxprod_override: Option<&Path>,
 ) -> Result<()> {
-    let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let device = open_device(dir, &project, ia, knxprod_override)?;
-    let ap = &device.ap;
-
-    let key = knx_prod::eval::full_key(ap, param);
-    knx_form::validate(ap, &key, value).with_context(|| format!("{param} = {value:?}"))?;
-    if !knx_form::is_editable(ap, &key) {
-        bail!("{param} is not user-editable (Access=None/ReadOnly in the knxprod)");
-    }
-
-    let mut values = device.values();
-    values.insert(key.clone(), value.to_string());
-    let ev = knx_prod::Evaluation::new(ap, &values);
-    if ev.is_forced(&key) {
-        bail!("{param} is set by the application (Assign/calculation); it cannot be changed");
-    }
-    if !ev.is_param_active(&key) {
-        eprintln!("warning: {param} is not visible with the current parameters");
-    }
-    let is_default = ev.default_of(&key) == Some(value);
-
-    let short = knx_prod::eval::short_key(ap, &key);
-    let dev = project
-        .devices
-        .iter_mut()
-        .find(|d| d.ia == ia)
-        .ok_or_else(|| anyhow::anyhow!("device {ia} not found"))?;
-    dev.parameters
-        .retain(|p| knx_prod::eval::full_key(ap, &p.id) != key);
-    if !is_default {
-        dev.parameters.push(ParameterValue {
-            id: short,
-            value: serde_yaml::Value::String(value.to_string()),
-        });
-    }
-    project.sort();
-    knx_store::save(dir, &project)?;
+    let changes = [(param.to_string(), value.to_string())];
+    let (ia, results, warnings) = project::set_parameters(&Store::new(dir), ia_str, &changes, knxprod_override)?;
+    print_warnings(&warnings.0);
+    let is_default = results.first().is_some_and(|r| r.is_default);
     println!(
         "Set {ia} {param} = {value}{}",
         if is_default { " (default, not stored)" } else { "" }
@@ -1604,141 +1071,40 @@ fn cmd_device_set(
 
 fn cmd_edit(dir: &Path, ia_str: &str, knxprod_override: Option<&Path>) -> Result<()> {
     let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let mut project = knx_store::load(dir)?;
-    let device = open_device(dir, &project, ia, knxprod_override)?;
-    let ap = &device.ap;
+    // The editor runs without the lock; the change is refused if the
+    // device's file changed meanwhile.
+    let snapshot = knx_store::read(dir)?;
+    let device = device::OpenDevice::open(dir, &snapshot.project, ia, knxprod_override)?;
 
     let header = format!("{ia} · {}", device.device_ref.name);
-    let saved = tui::edit_device(ap, &device.values(), &header)?;
+    let saved = tui::edit_device(&device.ap, &device.values(), &header)?;
     let Some(new_values) = saved else {
         println!("No changes saved");
         return Ok(());
     };
-
-    // Keep the project minimal and deterministic: store only values that
-    // differ from what the application would use without them.
-    let ev = knx_prod::Evaluation::new(ap, &new_values);
-    let mut params: Vec<ParameterValue> = new_values
-        .into_iter()
-        .filter(|(id, value)| {
-            !ev.unknown_keys.contains(id)
-                && !ev.is_forced(id)
-                && ev.default_of(id) != Some(value.as_str())
-        })
-        .map(|(id, value)| ParameterValue {
-            id: knx_prod::eval::short_key(ap, &id),
-            value: serde_yaml::Value::String(value),
-        })
-        .collect();
-    params.sort_by(|a, b| a.id.cmp(&b.id));
-    let dev = project
-        .devices
-        .iter_mut()
-        .find(|d| d.ia == ia)
-        .ok_or_else(|| anyhow::anyhow!("device {ia} not found"))?;
-    dev.parameters = params;
-    project.sort();
-    knx_store::save(dir, &project)?;
+    project::replace_parameters(&project::store_for_device(dir, &snapshot, ia), ia, new_values, knxprod_override)?;
     println!("Saved {ia}");
     Ok(())
 }
 
 fn cmd_export(dir: &Path, file: &Path, signing_key: Option<&Path>, signing_dll: Option<&Path>) -> Result<()> {
-    let project = knx_store::load(dir)?;
-    let default_key = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|c| c.join("knxcfg/ets-signing-key.pem"));
     let signer: Option<Box<dyn knx_proj::export::DirectorySigner>> = match (signing_key, signing_dll) {
         (_, Some(dll)) => Some(Box::new(ets_sign::DllSigner::new(dll)?)),
         (Some(key), None) => Some(Box::new(knx_proj::export::KeySigner(knx_proj::export::read_signing_key(key)?))),
-        (None, None) => match default_key.filter(|p| p.is_file()) {
+        (None, None) => match exchange::default_signing_key().filter(|p| p.is_file()) {
             Some(key) => Some(Box::new(knx_proj::export::KeySigner(knx_proj::export::read_signing_key(&key)?))),
             None => None,
         },
     };
-
-    let mut opened = Vec::new();
-    for d in project.topology.iter().flat_map(|a| &a.lines).flat_map(|l| &l.devices) {
-        opened.push(open_device(dir, &project, d.ia, None)?);
-    }
-    let devices: Vec<knx_proj::export::ExportDevice> = opened
-        .iter()
-        .map(|o| {
-            let catalog = o
-                .knxprod
-                .products
-                .iter()
-                .find(|p| p.hardware2program_ref_id.as_deref() == Some(o.device_ref.hardware.as_str()));
-            knx_proj::export::ExportDevice {
-                ia: o.device_ref.ia,
-                ap: &o.ap,
-                knxprod: o.knxprod.path().to_path_buf(),
-                product: o
-                    .device_ref
-                    .product
-                    .clone()
-                    .or_else(|| catalog.and_then(|p| p.product_ref_id.clone()))
-                    .unwrap_or_default(),
-                product_name: catalog.map(|p| p.name.clone()).unwrap_or_default(),
-            }
-        })
-        .collect();
-    let warnings = knx_proj::export::export(&project, &devices, signer.as_deref(), file)?;
+    let (name, warnings) = exchange::export(&Store::new(dir), file, signer.as_deref())?;
     print_warnings(&warnings);
     println!(
         "Exported \"{}\" to {}{}",
-        project.meta.name,
+        name,
         file.display(),
         if signer.is_some() { "" } else { " (unsigned)" }
     );
     Ok(())
-}
-
-fn yaml_to_string(v: &serde_yaml::Value) -> String {
-    match v {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Number(n) => n.to_string(),
-        serde_yaml::Value::Bool(b) => {
-            if *b { "1".to_string() } else { "0".to_string() }
-        }
-        _ => String::new(),
-    }
-}
-
-/// A project device with its resolved product data.
-struct OpenDevice {
-    device_ref: DeviceRef,
-    instance: DeviceInstance,
-    knxprod: knx_prod::KnxProd,
-    ap: knx_prod::ApplicationProgram,
-}
-
-impl OpenDevice {
-    /// The device's stored parameter values, keyed by full parameter key.
-    fn values(&self) -> std::collections::HashMap<String, String> {
-        self.instance
-            .parameters
-            .iter()
-            .map(|p| (knx_prod::eval::full_key(&self.ap, &p.id), yaml_to_string(&p.value)))
-            .collect()
-    }
-
-    fn overrides(&self) -> Vec<knx_prod::tables::ObjectOverride> {
-        knx_proj::object_overrides(&self.instance.objects)
-    }
-
-    fn links(&self) -> Vec<knx_prod::tables::Link> {
-        self.instance
-            .links
-            .iter()
-            .map(|l| knx_prod::tables::Link {
-                asap: l.object_number,
-                ga: l.ga.to_u16(),
-                send: l.send,
-            })
-            .collect()
-    }
 }
 
 /// `knxcfg go-mem-read <ia> <object>`: the data pointer, value type and
@@ -1755,8 +1121,8 @@ fn cmd_go_mem_read(
 ) -> Result<()> {
     use knx_prod::tables::TableFormat;
     let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
-    let project = knx_store::load(dir)?;
-    let device = open_device(dir, &project, ia, knxprod_override)?;
+    let project = knx_store::read(dir)?.project;
+    let device = device::OpenDevice::open(dir, &project, ia, knxprod_override)?;
     let ap = &device.ap;
     let format = device.knxprod.table_format(ap)?;
     if format != TableFormat::System7 {
@@ -1799,47 +1165,15 @@ fn cmd_go_mem_read(
         .copied()
         .collect::<Vec<_>>()
         .join(", ");
-    bus::go_mem_read(
-        interface,
-        ia,
-        object,
-        &entry,
-        &bus::ObjectInfo { label, datapoint_type, application: ap.id.clone() },
-    )
-}
-
-fn open_device(
-    dir: &Path,
-    project: &knx_core::Project,
-    ia: IndividualAddress,
-    knxprod_override: Option<&Path>,
-) -> Result<OpenDevice> {
-    let device_ref = project
-        .topology
-        .iter()
-        .flat_map(|a| a.lines.iter())
-        .flat_map(|l| l.devices.iter())
-        .find(|d| d.ia == ia)
-        .ok_or_else(|| anyhow::anyhow!("device {ia} not found in topology"))?
-        .clone();
-    let instance = project
-        .devices
-        .iter()
-        .find(|d| d.ia == ia)
-        .cloned()
-        .unwrap_or(DeviceInstance { ia, parameters: vec![], links: vec![], objects: vec![] });
-    let path = product_store::resolve(
-        &device_ref.hardware,
-        Some(dir),
-        device_ref.knxprod.as_deref().map(Path::new),
-        knxprod_override,
-    )?;
-    let knxprod = knx_prod::KnxProd::open(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let ap = knxprod
-        .application_program(&device_ref.hardware)
-        .with_context(|| format!("resolving {}", device_ref.hardware))?;
-    Ok(OpenDevice { device_ref, instance, knxprod, ap })
+    let info = knx_ops::bus::ObjectInfo { label, datapoint_type, application: ap.id.clone() };
+    let mut t = knx_ops::bus::open(interface)?;
+    let r = knx_ops::bus::go_mem_read(&mut *t, ia, &entry, &info)?;
+    let label = if info.label.is_empty() { String::new() } else { format!(" ({})", info.label) };
+    println!("{ia} group object {object}{label}: {}", r.value);
+    println!("  status: {}", r.status);
+    println!("  memory: {}", r.memory);
+    println!("  addresses from {}: valid if the device runs this application", info.application);
+    Ok(())
 }
 
 fn print_warnings(warnings: &[String]) {
@@ -1890,109 +1224,4 @@ fn print_group_objects(objects: &[(u16, knx_prod::tables::GroupObject)]) {
             obj.function_text
         );
     }
-}
-
-fn describe_step(step: &knx_prod::DownloadStep) -> String {
-    use knx_prod::DownloadStep as S;
-    let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let lsm = |o: &knx_prod::Object| match o {
-        knx_prod::Object::Index(i) => format!("LsmIdx={i}"),
-        other => other.to_string(),
-    };
-    match step {
-        S::Connect => "Connect".into(),
-        S::Disconnect => "Disconnect".into(),
-        S::Restart => "Restart".into(),
-        S::CompareProp { obj_idx, prop_id, inline_data } => {
-            format!("CompareProp ObjIdx={obj_idx} PropId={prop_id} Data={}", hex(inline_data))
-        }
-        S::Unload { object } => format!("Unload {}", lsm(object)),
-        S::Load { object } => format!("Load {}", lsm(object)),
-        S::LoadCompleted { object } => format!("LoadCompleted {}", lsm(object)),
-        S::AbsSegment { lsm_idx, seg_type, address, size, access, mem_type, seg_flags, data } => format!(
-            "AbsSegment LsmIdx={lsm_idx} SegType={seg_type} Address=0x{address:04x} Size={size} \
-             Access={access} MemType={mem_type} SegFlags={seg_flags} ({})",
-            if data.is_empty() { "allocate only".to_string() } else { format!("write {} bytes", data.len()) }
-        ),
-        S::TaskSegment { lsm_idx, address, pei_type, app_id } => format!(
-            "TaskSegment LsmIdx={lsm_idx} Address=0x{address:04x} PeiType={pei_type} AppId={}",
-            hex(app_id)
-        ),
-        S::RelSegment { lsm_idx, size, mode, fill } => {
-            format!("RelSegment LsmIdx={lsm_idx} Size={size} Mode={mode} Fill={fill}")
-        }
-        S::WriteRelMem { obj_idx, offset, data, verify } => format!(
-            "WriteRelMem ObjIdx={obj_idx} Offset={offset} Size={} Verify={verify}",
-            data.len()
-        ),
-        S::WriteProp { object, prop_id, data, verify } => {
-            format!("WriteProp {object} PropId={prop_id} Data={} Verify={verify}", hex(data))
-        }
-        S::WriteMem { address, data, verify } => {
-            format!("WriteMem Address=0x{address:04x} Size={} Verify={verify}", data.len())
-        }
-        S::WriteFilterTable { address, data, verify, cleared } => format!(
-            "WriteFilterTable Address=0x{address:04x} Size={} Verify={verify} ({} group addresses passed{})",
-            data.len(),
-            data.iter().map(|b| b.count_ones()).sum::<u32>(),
-            if *cleared { ", only non-zero octets written" } else { "" }
-        ),
-        S::ClearFilterTable { object } => format!("ClearFilterTable {object}"),
-        S::ReadProp { obj_idx, prop_id } => format!("ReadProp ObjIdx={obj_idx} PropId={prop_id}"),
-        S::CompareLoadedProp { obj_idx, prop_id } => {
-            format!("CompareProp ObjIdx={obj_idx} PropId={prop_id} with the value read before")
-        }
-        S::Delay { ms } => format!("Delay {ms} ms"),
-        S::MapError { original, mapped } => format!("MapError {original} -> {mapped}"),
-    }
-}
-
-
-
-/// Normalize a DPT given on the command line: `DPT-9`, `DPST-9-1`, `9`,
-/// `9.001` → `DPT-9` / `DPST-9-1`.
-fn normalize_dpt(s: &str) -> Result<String> {
-    let s = s.trim();
-    let bad = || anyhow::anyhow!("invalid DPT {s:?} (expected e.g. DPST-1-1, DPT-9 or 9.001)");
-    let (main, sub) = if let Some(r) = s.strip_prefix("DPST-") {
-        let (m, x) = r.split_once('-').ok_or_else(bad)?;
-        (m, Some(x))
-    } else if let Some(r) = s.strip_prefix("DPT-") {
-        (r, None)
-    } else if let Some((m, x)) = s.split_once('.') {
-        (m, Some(x))
-    } else {
-        (s, None)
-    };
-    let main: u32 = main.parse().map_err(|_| bad())?;
-    match sub {
-        None => Ok(format!("DPT-{main}")),
-        Some(x) => Ok(format!("DPST-{main}-{}", x.parse::<u32>().map_err(|_| bad())?)),
-    }
-}
-
-fn dpt_main(s: &str) -> Option<u32> {
-    normalize_dpt(s)
-        .ok()?
-        .split('-')
-        .nth(1)
-        .and_then(|m| m.parse().ok())
-}
-
-/// `0-5, 7, 9-12`
-fn number_ranges(numbers: impl Iterator<Item = u16>) -> String {
-    let mut v: Vec<u16> = numbers.collect();
-    v.sort_unstable();
-    v.dedup();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < v.len() {
-        let start = v[i];
-        while i + 1 < v.len() && v[i + 1] == v[i] + 1 {
-            i += 1;
-        }
-        out.push(if v[i] == start { start.to_string() } else { format!("{start}-{}", v[i]) });
-        i += 1;
-    }
-    out.join(", ")
 }

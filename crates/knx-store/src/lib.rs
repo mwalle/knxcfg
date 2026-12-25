@@ -491,20 +491,3 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
-
-/// The project, read under the lock (for callers not yet on [`read`]).
-pub fn load(dir: &Path) -> Result<Project> {
-    Ok(read(dir)?.project)
-}
-
-/// Replace the project with `project`, under the lock (for callers not
-/// yet on [`modify`]).
-pub fn save(dir: &Path, project: &Project) -> Result<()> {
-    if !dir.join("knx.yaml").exists() {
-        return init(dir, project);
-    }
-    modify(dir, |p| {
-        *p = project.clone();
-        Ok(())
-    })
-}

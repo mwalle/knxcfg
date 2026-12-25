@@ -8,6 +8,7 @@ members = [
     "crates/knx-form",
     "crates/knx-transport",
     "crates/knx-sim",
+    "crates/knx-ops",
     "crates/knxcfg",
 ]
 
