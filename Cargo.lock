@@ -592,8 +592,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "knx-core",
+ "libc",
  "serde",
  "serde_yaml",
+ "sha1",
 ]
 
 [[package]]

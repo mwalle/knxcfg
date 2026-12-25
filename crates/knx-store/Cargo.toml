@@ -8,3 +8,5 @@ knx-core = { path = "../knx-core" }
 serde.workspace = true
 serde_yaml.workspace = true
 anyhow.workspace = true
+libc.workspace = true
+sha1.workspace = true
