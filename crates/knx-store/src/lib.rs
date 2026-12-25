@@ -25,7 +25,7 @@
 //! based on it.
 
 use anyhow::{bail, Context, Result};
-use knx_core::{Area, DeviceInstance, GroupAddressEntry, GroupRange, Project, ProjectMeta, Space};
+use knx_core::{Area, DeviceInstance, GroupAddressEntry, GroupRange, Project, ProjectMeta, Space, UnassignedDevice};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
@@ -44,6 +44,7 @@ const TOPOLOGY_FILE: &str = "topology.yaml";
 const GROUPS_FILE: &str = "groups.yaml";
 const RANGES_FILE: &str = "ranges.yaml";
 const LOCATIONS_FILE: &str = "locations.yaml";
+const UNASSIGNED_FILE: &str = "unassigned.yaml";
 const DEVICES_DIR: &str = "devices";
 
 /// The revision of each project file, by path relative to the project
@@ -169,7 +170,7 @@ type Files = BTreeMap<String, Vec<u8>>;
 
 fn read_files(dir: &Path) -> Result<Files> {
     let mut files = Files::new();
-    for name in [META_FILE, TOPOLOGY_FILE, GROUPS_FILE, RANGES_FILE, LOCATIONS_FILE] {
+    for name in [META_FILE, TOPOLOGY_FILE, GROUPS_FILE, RANGES_FILE, LOCATIONS_FILE, UNASSIGNED_FILE] {
         let path = dir.join(name);
         match fs::read(&path) {
             Ok(data) => {
@@ -205,6 +206,7 @@ fn parse(dir: &Path, files: &Files) -> Result<Project> {
     let groups: Vec<GroupAddressEntry> = parse_opt(dir, files, GROUPS_FILE)?;
     let group_ranges: Vec<GroupRange> = parse_opt(dir, files, RANGES_FILE)?;
     let locations: Vec<Space> = parse_opt(dir, files, LOCATIONS_FILE)?;
+    let unassigned: Vec<UnassignedDevice> = parse_opt(dir, files, UNASSIGNED_FILE)?;
     let mut devices = Vec::new();
     for (path, data) in files.range(format!("{DEVICES_DIR}/")..) {
         if !path.starts_with(&format!("{DEVICES_DIR}/")) {
@@ -213,7 +215,7 @@ fn parse(dir: &Path, files: &Files) -> Result<Project> {
         let dev: DeviceInstance = parse_yaml(dir, path, data)?;
         devices.push(dev);
     }
-    let mut project = Project { meta, topology, groups, devices, group_ranges, locations };
+    let mut project = Project { meta, topology, groups, devices, group_ranges, locations, unassigned };
     project.sort();
     Ok(project)
 }
@@ -229,9 +231,9 @@ fn parse_opt<T: DeserializeOwned + Default>(dir: &Path, files: &Files, name: &st
     }
 }
 
-/// The files a project consists of, by relative path. Ranges and locations
-/// have a file only when there are any, so projects without them keep
-/// their four files.
+/// The files a project consists of, by relative path. Ranges, locations and
+/// devices without an address have a file only when there are any, so
+/// projects without them keep their four files.
 fn render(project: &Project) -> Result<BTreeMap<String, String>> {
     let mut p = project.clone();
     p.sort();
@@ -244,6 +246,9 @@ fn render(project: &Project) -> Result<BTreeMap<String, String>> {
     }
     if !p.locations.is_empty() {
         out.insert(LOCATIONS_FILE.to_string(), yaml(&p.locations)?);
+    }
+    if !p.unassigned.is_empty() {
+        out.insert(UNASSIGNED_FILE.to_string(), yaml(&p.unassigned)?);
     }
     for dev in &p.devices {
         out.insert(device_file(dev.ia), yaml(dev)?);
@@ -342,8 +347,19 @@ mod tests {
             number: None,
             usage: None,
             description: None,
-            devices: vec!["2.1.3".parse().unwrap()],
+            devices: vec!["2.1.3".parse().unwrap(), "psu-1".parse().unwrap()],
             spaces: vec![],
+        });
+        project.unassigned.push(UnassignedDevice {
+            id: "psu-1".into(),
+            line: Some("2.1".parse().unwrap()),
+            name: "Power supply".into(),
+            hardware: "M-0162_H-KNX.2D40E.2D1280-1_HP".into(),
+            knxprod: None,
+            product: None,
+            description: None,
+            comment: None,
+            serial_number: None,
         });
         project.devices.push(DeviceInstance {
             ia: "2.1.3".parse().unwrap(),
@@ -360,6 +376,9 @@ mod tests {
         });
 
         init(&dir, &project).unwrap();
+        let unassigned = fs::read_to_string(dir.join(UNASSIGNED_FILE)).unwrap();
+        assert!(unassigned.starts_with("- id: psu-1\n  line: '2.1'\n"), "{unassigned}");
+        assert!(fs::read_to_string(dir.join(LOCATIONS_FILE)).unwrap().contains("  - 2.1.3\n  - psu-1\n"));
         let loaded = read(&dir).unwrap().project;
 
         let mut expected = project.clone();
@@ -388,6 +407,7 @@ mod tests {
         })
         .unwrap();
         assert!(!dir.join("devices/1.1.3.yaml").exists());
+        assert!(!dir.join(UNASSIGNED_FILE).exists());
         assert!(read(&dir).unwrap().project.devices.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }

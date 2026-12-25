@@ -108,11 +108,16 @@ Send it first: `protocol` changes when a method changes incompatibly.
   "topology": [{"area": 1, "line": 1, "name": "Line 1", "medium": "TP",
                 "devices": ["1.1.5", "1.1.6"]}],
   "devices": [{"ia": "1.1.5", "name": "Actuator kitchen", "hardware": "M-0083_H-...",
-               "description": null, "comment": null, "links": 12}]
+               "application": true, "description": null, "comment": null, "links": 12}],
+  "unassigned": [{"id": "DI-46", "name": "KNX-40E-1280 Power Supply", "hardware": "M-0162_H-..._HP",
+                  "line": null, "knxprod": "vendor/...", "product": "M-0162_H-..."}]
 }
 ```
 
 Everything a list view needs, without product data (so it is fast).
+`application` is false for hardware without an application program (a power
+supply): `device.get` refuses it, there is nothing to configure. `unassigned`
+are the devices without an address (`unassigned.yaml`).
 
 ### `device.get` `{ia, lang?}`
 

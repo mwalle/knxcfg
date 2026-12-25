@@ -383,6 +383,7 @@ impl Server {
                         "ia": d.ia.to_string(),
                         "name": d.name,
                         "hardware": d.hardware,
+                        "application": knx_core::has_application(&d.hardware),
                         "description": d.description,
                         "comment": d.comment,
                         "links": links,
@@ -398,6 +399,7 @@ impl Server {
             "ranges": serde_json::to_value(&p.group_ranges).map_err(anyhow::Error::from)?,
             "topology": topology,
             "devices": devices,
+            "unassigned": serde_json::to_value(&p.unassigned).map_err(anyhow::Error::from)?,
         }))
     }
 

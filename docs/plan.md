@@ -105,6 +105,8 @@ project/
 ├─ knx.yaml                 # project metadata, addressing style, format version
 ├─ topology.yaml            # areas/lines/devices with IAs
 ├─ group-addresses.yaml     # GA tree (sorted deterministically)
+├─ locations.yaml           # building structure; devices by IA, or by id (below)
+├─ unassigned.yaml          # devices without an IA (power supplies, not yet addressed)
 ├─ devices/
 │   └─ 1.1.1.yaml           # device instance: hardware ref, parameters, GO links
 └─ vendor/

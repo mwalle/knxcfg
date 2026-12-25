@@ -95,6 +95,14 @@ enum Cmd {
     },
     /// Remove a device from the topology
     Rm { ia: String },
+    /// Give a device without an address (unassigned.yaml) its individual
+    /// address in the project; `prog-ia` then loads it into the device
+    Assign {
+        /// Id of the device, e.g. DI-46 (see `knxcfg list`)
+        id: String,
+        /// Individual address, e.g. 1.1.5
+        ia: String,
+    },
     /// Add a group address
     GroupAdd {
         /// Group address, e.g. 1/2/3
@@ -352,6 +360,12 @@ fn main() -> Result<()> {
             let dir = resolve_project(project.as_deref())?;
             cmd_rm(&dir, &ia)
         }
+        Cmd::Assign { id, ia } => {
+            let dir = resolve_project(project.as_deref())?;
+            let ia = project::assign_address(&Store::new(&dir), &id, &ia)?;
+            println!("{id} is {ia} now");
+            Ok(())
+        }
         Cmd::GroupAdd { ga, name, dpt } => {
             let dir = resolve_project(project.as_deref())?;
             cmd_group_add(&dir, &ga, name.as_deref(), dpt.as_deref())
@@ -492,6 +506,12 @@ fn cmd_import(dir: &Path, file: &Path, force: bool) -> Result<()> {
         "Imported \"{}\": {} device(s), {} group address(es), {} link(s)",
         imported.name, imported.devices, imported.groups, imported.links
     );
+    if imported.bare_devices > 0 {
+        println!(
+            "Kept {} device(s) without parameters: no address or no application program",
+            imported.bare_devices
+        );
+    }
     println!(
         "Compared with ETS: {} group object(s), {} module argument(s); {} device(s) differ",
         imported.compared_objects, imported.compared_arguments, imported.differing
@@ -524,6 +544,14 @@ fn cmd_list(dir: &Path) -> Result<()> {
             for dev in &line.devices {
                 println!("      {} {}  [{}]", dev.ia, dev.name, dev.hardware);
             }
+        }
+    }
+
+    if !project.unassigned.is_empty() {
+        println!("\nDevices without an address:");
+        for u in &project.unassigned {
+            let line = u.line.map(|l| format!("  (line {l})")).unwrap_or_default();
+            println!("  {} {}  [{}]{line}", u.id, u.name, u.hardware);
         }
     }
 

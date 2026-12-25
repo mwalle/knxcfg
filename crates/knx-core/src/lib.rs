@@ -96,6 +96,127 @@ impl<'de> Deserialize<'de> for IndividualAddress {
     }
 }
 
+/// A line of the topology, `area.line` (e.g. `1.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LineAddress {
+    pub area: u8,
+    pub line: u8,
+}
+
+impl LineAddress {
+    pub fn new(area: u8, line: u8) -> Result<Self, AddressError> {
+        if area > 15 || line > 15 {
+            return Err(AddressError::Range("area and line must be 0..=15"));
+        }
+        Ok(Self { area, line })
+    }
+
+    pub fn of(ia: IndividualAddress) -> Self {
+        Self { area: ia.area, line: ia.line }
+    }
+}
+
+impl fmt::Display for LineAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.area, self.line)
+    }
+}
+
+impl FromStr for LineAddress {
+    type Err = AddressError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let err = || AddressError::Format(s.to_string());
+        let (area, line) = s.split_once('.').ok_or_else(err)?;
+        Self::new(area.parse().map_err(|_| err())?, line.parse().map_err(|_| err())?)
+    }
+}
+
+impl Serialize for LineAddress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for LineAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// How the project refers to a device: by its individual address, or, for a
+/// device that has none, by its id in `unassigned.yaml`. Stored as the plain
+/// text: `1.1.5` or `DI-46`. An id starts with a letter, so the two never
+/// look alike.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DeviceKey {
+    Ia(IndividualAddress),
+    Id(String),
+}
+
+impl DeviceKey {
+    pub fn ia(&self) -> Option<IndividualAddress> {
+        match self {
+            DeviceKey::Ia(ia) => Some(*ia),
+            DeviceKey::Id(_) => None,
+        }
+    }
+}
+
+/// Whether `id` can name a device without an individual address: a letter
+/// first, then letters, digits, `-`, `_` or `.`.
+pub fn check_device_id(id: &str) -> Result<(), AddressError> {
+    let mut chars = id.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_alphabetic());
+    if !first_ok || !chars.all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(AddressError::Format(format!(
+            "{id:?} (a device id starts with a letter and holds letters, digits, '-', '_' or '.')"
+        )));
+    }
+    Ok(())
+}
+
+impl From<IndividualAddress> for DeviceKey {
+    fn from(ia: IndividualAddress) -> Self {
+        DeviceKey::Ia(ia)
+    }
+}
+
+impl fmt::Display for DeviceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceKey::Ia(ia) => ia.fmt(f),
+            DeviceKey::Id(id) => f.write_str(id),
+        }
+    }
+}
+
+impl FromStr for DeviceKey {
+    type Err = AddressError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.starts_with(|c: char| c.is_ascii_digit()) {
+            return s.parse().map(DeviceKey::Ia);
+        }
+        check_device_id(s)?;
+        Ok(DeviceKey::Id(s.to_string()))
+    }
+}
+
+impl Serialize for DeviceKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// 16-bit Group Address (3-level style), `Main/Middle/Sub` (e.g. `1/2/3`).
 /// Main is 0..=31, middle is 0..=7, sub is 0..=255.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -222,6 +343,10 @@ pub struct Project {
     /// The building structure (ETS: buildings view).
     #[serde(default)]
     pub locations: Vec<Space>,
+    /// Devices without an individual address (ETS: unassigned devices, or
+    /// devices on a line that have no address yet).
+    #[serde(default)]
+    pub unassigned: Vec<UnassignedDevice>,
 }
 
 impl Default for Project {
@@ -238,6 +363,7 @@ impl Default for Project {
             devices: Vec::new(),
             group_ranges: Vec::new(),
             locations: Vec::new(),
+            unassigned: Vec::new(),
         }
     }
 }
@@ -294,11 +420,40 @@ impl Project {
             dev.objects.sort_by_key(|o| o.object_number);
         }
         sort_ranges(&mut self.group_ranges);
+        self.unassigned.sort_by(|a, b| a.id.cmp(&b.id));
     }
 
     /// The device reference of `ia` in the topology.
     pub fn device_ref(&self, ia: IndividualAddress) -> Option<&DeviceRef> {
         self.topology.iter().flat_map(|a| &a.lines).flat_map(|l| &l.devices).find(|d| d.ia == ia)
+    }
+
+    /// The device without an address that has id `id`.
+    pub fn unassigned_device(&self, id: &str) -> Option<&UnassignedDevice> {
+        self.unassigned.iter().find(|d| d.id == id)
+    }
+
+    /// Whether the project has the device `key` refers to.
+    pub fn has_device(&self, key: &DeviceKey) -> bool {
+        match key {
+            DeviceKey::Ia(ia) => self.device_ref(*ia).is_some(),
+            DeviceKey::Id(id) => self.unassigned_device(id).is_some(),
+        }
+    }
+
+    /// Replace `from` by `to` in the device lists of the locations, or drop
+    /// it there with `to` = `None`.
+    pub fn rekey_locations(&mut self, from: &DeviceKey, to: Option<&DeviceKey>) {
+        fn walk(spaces: &mut [Space], from: &DeviceKey, to: Option<&DeviceKey>) {
+            for s in spaces {
+                match to {
+                    Some(to) => s.devices.iter_mut().filter(|d| *d == from).for_each(|d| *d = to.clone()),
+                    None => s.devices.retain(|d| d != from),
+                }
+                walk(&mut s.spaces, from, to);
+            }
+        }
+        walk(&mut self.locations, from, to);
     }
 }
 
@@ -433,10 +588,48 @@ pub struct Space {
     pub usage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The devices placed here: individual addresses, or ids of devices
+    /// without one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub devices: Vec<IndividualAddress>,
+    pub devices: Vec<DeviceKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<Space>,
+}
+
+/// A device without an individual address, stored in `unassigned.yaml`:
+/// a power supply or choke ETS keeps on no line, or a device on a line that
+/// has not got its address yet. Locations refer to it by `id`. Its
+/// parameters and links are not kept; they need an address
+/// (`devices/<ia>.yaml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnassignedDevice {
+    /// Imported devices get ETS's id without the project prefix (`DI-46`),
+    /// so importing again keeps it; any other id may replace it.
+    pub id: String,
+    /// The line the device is on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<LineAddress>,
+    pub name: String,
+    /// knxprod Hardware2ProgramRefId; a device without an application has
+    /// one that ends in `_HP`.
+    pub hardware: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knxprod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+}
+
+/// Whether a knxprod Hardware2ProgramRefId names an application program;
+/// hardware without one (power supplies, chokes) has a ref that stops at
+/// `_HP`.
+pub fn has_application(h2p: &str) -> bool {
+    !h2p.is_empty() && !h2p.ends_with("_HP")
 }
 
 /// Device instance data (parameters + links), stored in `devices/<ia>.yaml`.
@@ -545,6 +738,33 @@ impl std::str::FromStr for Priority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_keys() {
+        assert_eq!("1.1.5".parse::<DeviceKey>().unwrap(), DeviceKey::Ia(IndividualAddress::new(1, 1, 5).unwrap()));
+        assert_eq!("DI-46".parse::<DeviceKey>().unwrap(), DeviceKey::Id("DI-46".into()));
+        assert_eq!("netzteil_hv.2".parse::<DeviceKey>().unwrap().to_string(), "netzteil_hv.2");
+        for bad in ["1.1", "1.1.x", "", "-a", "a b", "1x"] {
+            assert!(bad.parse::<DeviceKey>().is_err(), "{bad}");
+        }
+        assert_eq!("1.15".parse::<LineAddress>().unwrap(), LineAddress::new(1, 15).unwrap());
+        assert!("1.16".parse::<LineAddress>().is_err());
+    }
+
+    #[test]
+    fn rekey_locations() {
+        let mut p = Project::default();
+        let space = |devices: Vec<DeviceKey>, spaces| Space {
+            kind: "Room".into(), name: "r".into(), number: None, usage: None, description: None, devices, spaces,
+        };
+        let id = DeviceKey::Id("DI-1".into());
+        let ia = DeviceKey::Ia("1.1.1".parse().unwrap());
+        p.locations = vec![space(vec![], vec![space(vec![id.clone()], vec![])])];
+        p.rekey_locations(&id, Some(&ia));
+        assert_eq!(p.locations[0].spaces[0].devices, vec![ia.clone()]);
+        p.rekey_locations(&ia, None);
+        assert!(p.locations[0].spaces[0].devices.is_empty());
+    }
 
     #[test]
     fn ia_string_roundtrip() {

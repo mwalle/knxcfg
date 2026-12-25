@@ -16,7 +16,7 @@ fn import(sample: &str) -> Option<Imported> {
     let file = ProjectFile::open(&path).unwrap();
     let dir = std::env::temp_dir().join(format!("knx-proj-{}-{sample}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let imported = file.convert(|h2p| resolve(&file, &dir, h2p)).unwrap();
+    let imported = file.convert(|h2p| resolve(&file, &dir, h2p), |_, _| Ok(Default::default())).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     Some(imported)
 }

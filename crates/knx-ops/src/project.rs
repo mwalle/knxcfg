@@ -4,8 +4,8 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use knx_core::{
-    Area, DeviceInstance, DeviceRef, GroupAddress, GroupAddressEntry, GroupObjectLink, IndividualAddress, Line,
-    ObjectSettings, ParameterValue, Priority, Project,
+    Area, DeviceInstance, DeviceKey, DeviceRef, GroupAddress, GroupAddressEntry, GroupObjectLink, IndividualAddress,
+    Line, ObjectSettings, ParameterValue, Priority, Project,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -72,26 +72,7 @@ pub fn add_device(
     let recorded = products::record_path(&store.dir, knxprod_path);
 
     store.modify(|project| {
-        let area = match project.topology.iter_mut().position(|a| a.number == ia.area) {
-            Some(i) => &mut project.topology[i],
-            None => {
-                project.topology.push(Area { number: ia.area, name: format!("Area {}", ia.area), lines: vec![] });
-                project.topology.last_mut().unwrap()
-            }
-        };
-        let line = match area.lines.iter().position(|l| l.number == ia.line) {
-            Some(i) => &mut area.lines[i],
-            None => {
-                area.lines.push(Line {
-                    number: ia.line,
-                    name: format!("Line {}", ia.line),
-                    medium: None,
-                    description: None,
-                    devices: vec![],
-                });
-                area.lines.last_mut().unwrap()
-            }
-        };
+        let line = line_mut(project, ia);
         if line.devices.iter().any(|d| d.ia == ia) {
             bail!("device {ia} already exists");
         }
@@ -114,6 +95,67 @@ pub fn add_device(
     Ok((ia, product.name.clone()))
 }
 
+/// The line of `ia`, made (with its area) if the project has none.
+fn line_mut(project: &mut Project, ia: IndividualAddress) -> &mut Line {
+    let area = match project.topology.iter_mut().position(|a| a.number == ia.area) {
+        Some(i) => &mut project.topology[i],
+        None => {
+            project.topology.push(Area { number: ia.area, name: format!("Area {}", ia.area), lines: vec![] });
+            project.topology.last_mut().unwrap()
+        }
+    };
+    match area.lines.iter().position(|l| l.number == ia.line) {
+        Some(i) => &mut area.lines[i],
+        None => {
+            area.lines.push(Line {
+                number: ia.line,
+                name: format!("Line {}", ia.line),
+                medium: None,
+                description: None,
+                devices: vec![],
+            });
+            area.lines.last_mut().unwrap()
+        }
+    }
+}
+
+/// Give the device without an address `id` the address `ia`: it moves from
+/// `unassigned.yaml` to its line in the topology, and the locations refer
+/// to it by `ia` from now on. A device with an application program starts
+/// with the product's defaults (`devices/<ia>.yaml`). This changes the
+/// project only; `knxcfg prog-ia` gives the device the address.
+pub fn assign_address(store: &Store, id: &str, ia: &str) -> Result<IndividualAddress> {
+    let ia = parse_ia(ia)?;
+    device::check_device_address(ia)?;
+    store.modify(|project| {
+        if project.device_ref(ia).is_some() {
+            bail!("device {ia} already exists");
+        }
+        let i = project
+            .unassigned
+            .iter()
+            .position(|u| u.id == id)
+            .ok_or_else(|| anyhow!("no device without an address has the id {id}"))?;
+        let u = project.unassigned.remove(i);
+        if knx_core::has_application(&u.hardware) && !project.devices.iter().any(|d| d.ia == ia) {
+            project.devices.push(DeviceInstance { ia, parameters: vec![], links: vec![], objects: vec![] });
+        }
+        line_mut(project, ia).devices.push(DeviceRef {
+            ia,
+            name: u.name,
+            hardware: u.hardware,
+            application: None,
+            knxprod: u.knxprod,
+            product: u.product,
+            description: u.description,
+            comment: u.comment,
+            serial_number: u.serial_number,
+        });
+        project.rekey_locations(&DeviceKey::Id(u.id), Some(&DeviceKey::Ia(ia)));
+        Ok(ia)
+    })
+}
+
 pub fn remove_device(store: &Store, ia: &str) -> Result<IndividualAddress> {
     let ia = parse_ia(ia)?;
     store.modify(|project| {
@@ -129,6 +171,7 @@ pub fn remove_device(store: &Store, ia: &str) -> Result<IndividualAddress> {
         if !removed {
             bail!("device {ia} not found");
         }
+        project.rekey_locations(&DeviceKey::Ia(ia), None);
         Ok(ia)
     })
 }
@@ -570,4 +613,54 @@ pub fn store_for_device(dir: &Path, snapshot: &knx_store::Snapshot, ia: Individu
     let file = knx_store::device_file(ia);
     let rev = snapshot.revs.get(&file).cloned().unwrap_or_default();
     Store::new(dir).expecting(knx_store::Revs::from([(file, rev)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knx_core::{Space, UnassignedDevice};
+
+    #[test]
+    fn assign_and_remove_keep_the_locations_right() {
+        let dir = std::env::temp_dir().join(format!("knx-ops-assign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Project::default();
+        p.unassigned.push(UnassignedDevice {
+            id: "DI-46".into(),
+            line: None,
+            name: "Power supply".into(),
+            hardware: "M-0162_H-KNX.2D40E.2D1280-1_HP".into(),
+            knxprod: None,
+            product: None,
+            description: None,
+            comment: None,
+            serial_number: Some("0162:00000001".into()),
+        });
+        p.locations.push(Space {
+            kind: "DistributionBoard".into(),
+            name: "Hauptverteiler".into(),
+            number: None,
+            usage: None,
+            description: None,
+            devices: vec!["DI-46".parse().unwrap()],
+            spaces: vec![],
+        });
+        knx_store::init(&dir, &p).unwrap();
+        let store = Store::new(&dir);
+
+        assert!(assign_address(&store, "DI-47", "1.1.5").is_err());
+        let ia = assign_address(&store, "DI-46", "1.1.5").unwrap();
+        let p = store.read().unwrap().project;
+        assert!(p.unassigned.is_empty());
+        let d = p.device_ref(ia).unwrap();
+        assert_eq!((d.name.as_str(), d.serial_number.as_deref()), ("Power supply", Some("0162:00000001")));
+        // No application: nothing to configure, so no devices/<ia>.yaml.
+        assert!(p.devices.is_empty());
+        assert_eq!(p.locations[0].devices, vec![DeviceKey::Ia(ia)]);
+        assert!(!dir.join("unassigned.yaml").exists());
+
+        remove_device(&store, "1.1.5").unwrap();
+        assert!(store.read().unwrap().project.locations[0].devices.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

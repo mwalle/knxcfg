@@ -133,6 +133,13 @@ impl KnxProd {
             && self.products.iter().any(|p| p.hardware2program_ref_id.as_deref() == Some(h2p))
     }
 
+    /// Whether the catalog lists `h2p`, with or without its application
+    /// program. Hardware without an application (power supplies, chokes) has
+    /// only this.
+    pub fn lists(&self, h2p: &str) -> bool {
+        self.products.iter().any(|p| p.hardware2program_ref_id.as_deref() == Some(h2p))
+    }
+
     /// The `Hardware2ProgramRefId`s the knxprod provides (see [`Self::provides`]).
     pub fn provided(&self) -> std::collections::BTreeSet<&str> {
         self.products

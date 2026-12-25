@@ -11,6 +11,9 @@ use crate::project::Store;
 pub struct Imported {
     pub name: String,
     pub devices: usize,
+    /// Devices kept without parameters: without an address, or hardware
+    /// without an application program.
+    pub bare_devices: usize,
     pub groups: usize,
     pub links: usize,
     /// Group objects and module arguments compared with what ETS shows.
@@ -24,7 +27,16 @@ pub struct Imported {
 }
 
 fn is_empty(p: &knx_core::Project) -> bool {
-    p.topology.is_empty() && p.groups.is_empty() && p.devices.is_empty()
+    p.topology.is_empty() && p.groups.is_empty() && p.devices.is_empty() && p.unassigned.is_empty()
+}
+
+/// The catalog name of `product` (or else of `h2p`) in a knxprod.
+fn catalog_name(kp: &knx_prod::KnxProd, h2p: &str, product: &str) -> String {
+    let by_product = kp.products.iter().find(|p| !product.is_empty() && p.product_ref_id.as_deref() == Some(product));
+    by_product
+        .or_else(|| kp.products.iter().find(|p| p.hardware2program_ref_id.as_deref() == Some(h2p)))
+        .map(|p| p.name.clone())
+        .unwrap_or_default()
 }
 
 /// Import an ETS project into `store`, replacing its contents (only with
@@ -52,6 +64,14 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
             missing.entry(manufacturer).or_default().insert(h2p);
         }
     }
+    // Hardware without an application needs only the catalog and hardware
+    // of its manufacturer.
+    for h2p in proj.bare_hardware_refs() {
+        if products::find_hardware(&h2p, Some(dir))?.is_none() {
+            let manufacturer = h2p.split('_').next().unwrap_or_default().to_string();
+            missing.entry(manufacturer).or_default();
+        }
+    }
     let stem = file.file_stem().unwrap_or_default().to_string_lossy();
     for (manufacturer, h2ps) in &missing {
         std::fs::create_dir_all(&vendor)?;
@@ -68,7 +88,8 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
         unpacked(&dest);
     }
 
-    let imported = proj.convert(|h2p| {
+    let imported = proj.convert(
+        |h2p| {
         let path = products::resolve(h2p, Some(dir), None, None)?;
         let kp = products::open(&path)?;
         let name = kp
@@ -85,7 +106,18 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
             name,
             knxprod: Some(products::record_path(dir, &path)),
         })
-    })?;
+        },
+        |h2p, product| {
+            let Some(path) = products::find_hardware(h2p, Some(dir))? else {
+                return Ok(knx_proj::ResolvedHardware::default());
+            };
+            let kp = products::open(&path)?;
+            Ok(knx_proj::ResolvedHardware {
+                name: catalog_name(&kp, h2p, product),
+                knxprod: Some(products::record_path(dir, &path)),
+            })
+        },
+    )?;
 
     store.modify(|project| {
         if !force && !is_empty(project) {
@@ -99,6 +131,9 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
     Ok(Imported {
         name: p.meta.name.clone(),
         devices: p.devices.len(),
+        bare_devices: p.unassigned.len()
+            + p.topology.iter().flat_map(|a| &a.lines).flat_map(|l| &l.devices).count()
+            - p.devices.len(),
         groups: p.groups.len(),
         links: p.devices.iter().map(|d| d.links.len()).sum(),
         compared_objects: imported.checks.iter().map(|c| c.compared_objects).sum(),
@@ -132,8 +167,37 @@ pub fn export(
     let snapshot = store.read()?;
     let project = &snapshot.project;
     let mut opened = Vec::new();
+    let mut hardware = Vec::new();
+    let mut bare = |key: knx_core::DeviceKey, h2p: &str, product: Option<&str>, recorded: Option<&str>| -> Result<()> {
+        let path = products::resolve_hardware(h2p, Some(&store.dir), recorded.map(Path::new))
+            .with_context(|| format!("device {key}"))?;
+        let kp = products::open(&path)?;
+        let product_ref = match product {
+            Some(p) => p.to_string(),
+            None => kp
+                .products
+                .iter()
+                .find(|p| p.hardware2program_ref_id.as_deref() == Some(h2p))
+                .and_then(|p| p.product_ref_id.clone())
+                .unwrap_or_default(),
+        };
+        hardware.push(knx_proj::export::ExportHardware {
+            key,
+            product_name: catalog_name(&kp, h2p, &product_ref),
+            product: product_ref,
+            knxprod: path,
+        });
+        Ok(())
+    };
     for d in project.topology.iter().flat_map(|a| &a.lines).flat_map(|l| &l.devices) {
-        opened.push(OpenDevice::open(&store.dir, project, d.ia, None)?);
+        if knx_core::has_application(&d.hardware) {
+            opened.push(OpenDevice::open(&store.dir, project, d.ia, None)?);
+        } else {
+            bare(d.ia.into(), &d.hardware, d.product.as_deref(), d.knxprod.as_deref())?;
+        }
+    }
+    for u in &project.unassigned {
+        bare(knx_core::DeviceKey::Id(u.id.clone()), &u.hardware, u.product.as_deref(), u.knxprod.as_deref())?;
     }
     let devices: Vec<knx_proj::export::ExportDevice> = opened
         .iter()
@@ -157,6 +221,6 @@ pub fn export(
             }
         })
         .collect();
-    let warnings = knx_proj::export::export(project, &devices, signer, file)?;
+    let warnings = knx_proj::export::export(project, &devices, &hardware, signer, file)?;
     Ok((project.meta.name.clone(), warnings))
 }

@@ -31,8 +31,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use knx_core::{
-    Area, DeviceInstance, DeviceRef, GroupAddress, GroupAddressEntry, GroupObjectLink,
-    GroupAddressStyle, IndividualAddress, Line, Medium, ObjectSettings, ParameterValue, Priority, Project, Space,
+    Area, DeviceInstance, DeviceKey, DeviceRef, GroupAddress, GroupAddressEntry, GroupObjectLink,
+    GroupAddressStyle, IndividualAddress, Line, LineAddress, Medium, ObjectSettings, ParameterValue, Priority, Project,
+    Space, UnassignedDevice,
 };
 use knx_prod::eval::{full_key, short_key};
 use knx_prod::tables::{self, GroupObject, Link, ObjectOverride, TableFormat};
@@ -445,10 +446,24 @@ impl ProjectFile {
             .flat_map(XmlLine::devices)
     }
 
-    /// The `Hardware2ProgramRefId`s of the devices in the project.
+    /// The `Hardware2ProgramRefId`s of the devices in the project that have
+    /// an application program and an address, the ones the import reads.
     pub fn hardware_refs(&self) -> BTreeSet<String> {
         self.devices()
-            .filter(|d| d.has_application())
+            .filter(|d| d.has_application() && d.address.is_some())
+            .map(|d| d.h2p.clone())
+            .collect()
+    }
+
+    /// The `Hardware2ProgramRefId`s of the other devices, which the import
+    /// keeps without parameters: hardware without an application program
+    /// (power supplies, chokes) and devices without an address, also those
+    /// on no line.
+    pub fn bare_hardware_refs(&self) -> BTreeSet<String> {
+        let unassigned = self.installation.topology.iter().filter_map(|t| t.unassigned.as_ref());
+        self.devices()
+            .chain(unassigned.flat_map(|u| &u.devices))
+            .filter(|d| !d.h2p.is_empty() && !(d.has_application() && d.address.is_some()))
             .map(|d| d.h2p.clone())
             .collect()
     }
@@ -510,9 +525,14 @@ impl ProjectFile {
         Ok(())
     }
 
-    /// Convert to the typed model. `resolve` provides the product data of a
-    /// `Hardware2ProgramRefId`.
-    pub fn convert(&self, mut resolve: impl FnMut(&str) -> Result<ResolvedProduct>) -> Result<Imported> {
+    /// Convert to the model. `resolve` gives the product data of a device
+    /// with an application program, `hardware` the catalog name and knxprod
+    /// of the others (`Hardware2ProgramRefId`, `ProductRefId`).
+    pub fn convert(
+        &self,
+        mut resolve: impl FnMut(&str) -> Result<ResolvedProduct>,
+        mut hardware: impl FnMut(&str, &str) -> Result<ResolvedHardware>,
+    ) -> Result<Imported> {
         let mut warnings = Vec::new();
         let style = match self.group_address_style.as_str() {
             // Three levels are the default.
@@ -524,15 +544,6 @@ impl ProjectFile {
                 None
             }
         };
-
-        let unassigned = self.installation.topology.iter().filter_map(|t| t.unassigned.as_ref());
-        for dev in unassigned.flat_map(|u| &u.devices) {
-            warnings.push(format!(
-                "device {} ({}) is on no line and was skipped",
-                dev.id,
-                if dev.name.is_empty() { &dev.h2p } else { &dev.name },
-            ));
-        }
 
         let groups = self.collect_groups(&mut warnings)?;
         let ga_ids: GaIds = groups
@@ -547,7 +558,32 @@ impl ProjectFile {
         project.groups = groups.into_iter().map(|(_, entry)| entry).collect();
         let ranges = self.installation.group_addresses.as_ref().and_then(|g| g.ranges.as_ref());
         project.group_ranges = ranges.iter().flat_map(|r| &r.items).filter_map(group_range).collect();
-        let mut device_ids: HashMap<&str, IndividualAddress> = HashMap::new();
+        let mut device_ids: HashMap<&str, DeviceKey> = HashMap::new();
+        // A device kept without parameters: no address, or no application.
+        let mut bare = |dev: &XmlDevice,
+                        line: Option<LineAddress>,
+                        warnings: &mut Vec<String>|
+         -> Result<UnassignedDevice> {
+            let hw = hardware(&dev.h2p, &dev.product)?;
+            let linked = |r: &ComObjectInstanceRef| !r.links.is_empty() || r.connectors.is_some();
+            let kept = dev.parameters.as_ref().is_some_and(|p| !p.items.is_empty())
+                || dev.objects.as_ref().is_some_and(|o| o.items.iter().any(linked));
+            let id = device_id(&dev.id);
+            if kept {
+                warnings.push(format!("{id} has no address: its parameters and links were not imported"));
+            }
+            Ok(UnassignedDevice {
+                id,
+                line,
+                name: if dev.name.is_empty() { hw.name } else { dev.name.clone() },
+                hardware: dev.h2p.clone(),
+                knxprod: hw.knxprod,
+                product: non_empty(&dev.product),
+                description: non_empty(&dev.description),
+                comment: non_empty(&dev.comment),
+                serial_number: serial_number(&dev.serial_number),
+            })
+        };
 
         let mut products: HashMap<String, ResolvedProduct> = HashMap::new();
         let mut checks = Vec::new();
@@ -569,10 +605,10 @@ impl ProjectFile {
                 };
                 for dev in xml_line.devices() {
                     let Some(address) = dev.address else {
-                        warnings.push(format!(
-                            "device {} on line {}.{} has no address and was skipped",
-                            dev.id, area.number, line.number
-                        ));
+                        let line_address = LineAddress::new(area.number, line.number)?;
+                        let u = bare(dev, Some(line_address), &mut warnings)?;
+                        device_ids.insert(&dev.id, DeviceKey::Id(u.id.clone()));
+                        project.unassigned.push(u);
                         continue;
                     };
                     let ia = IndividualAddress::new(area.number, line.number, address)
@@ -582,7 +618,21 @@ impl ProjectFile {
                         continue;
                     }
                     if !dev.has_application() {
-                        warnings.push(format!("device {ia} has no application program and was skipped"));
+                        // Nothing to download: kept on its line, without a
+                        // devices/<ia>.yaml.
+                        let u = bare(dev, None, &mut warnings)?;
+                        line.devices.push(DeviceRef {
+                            ia,
+                            name: u.name,
+                            hardware: u.hardware,
+                            application: None,
+                            knxprod: u.knxprod,
+                            product: u.product,
+                            description: u.description,
+                            comment: u.comment,
+                            serial_number: u.serial_number,
+                        });
+                        device_ids.insert(&dev.id, DeviceKey::Ia(ia));
                         continue;
                     }
                     if !products.contains_key(&dev.h2p) {
@@ -617,12 +667,24 @@ impl ProjectFile {
                         comment: non_empty(&dev.comment),
                         serial_number: serial_number(&dev.serial_number),
                     });
-                    device_ids.insert(&dev.id, ia);
+                    device_ids.insert(&dev.id, DeviceKey::Ia(ia));
                     project.devices.push(converted.instance);
                 }
                 area.lines.push(line);
             }
             project.topology.push(area);
+        }
+        let unassigned = self.installation.topology.iter().filter_map(|t| t.unassigned.as_ref());
+        for dev in unassigned.flat_map(|u| &u.devices) {
+            let u = bare(dev, None, &mut warnings)?;
+            device_ids.insert(&dev.id, DeviceKey::Id(u.id.clone()));
+            project.unassigned.push(u);
+        }
+        let mut ids = HashSet::new();
+        for u in &project.unassigned {
+            if !ids.insert(u.id.clone()) {
+                bail!("two devices without an address have the id {}", u.id);
+            }
         }
         // A coupler's filter table needs the links of all the other devices.
         for (ia, h2p, values, check) in couplers {
@@ -701,11 +763,25 @@ fn group_range(r: &GroupRange) -> Option<knx_core::GroupRange> {
     })
 }
 
-fn space(s: &XmlSpace, devices: &HashMap<&str, IndividualAddress>, warnings: &mut Vec<String>) -> Space {
+/// The id a device without an address gets: ETS's id without the project
+/// part (`P-0191-0_DI-46` → `DI-46`), so importing again keeps it.
+fn device_id(ets_id: &str) -> String {
+    let id = ets_id.split_once('_').map_or(ets_id, |(_, rest)| rest);
+    if knx_core::check_device_id(id).is_ok() {
+        return id.to_string();
+    }
+    let cleaned: String = ets_id
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    format!("D-{cleaned}")
+}
+
+fn space(s: &XmlSpace, devices: &HashMap<&str, DeviceKey>, warnings: &mut Vec<String>) -> Space {
     let mut ias = Vec::new();
     for d in &s.devices {
         match devices.get(d.ref_id.as_str()) {
-            Some(ia) => ias.push(*ia),
+            Some(key) => ias.push(key.clone()),
             None => warnings.push(format!("{} {:?} refers to device {}, which was not imported", s.kind, s.name, d.ref_id)),
         }
     }
@@ -734,6 +810,15 @@ impl XmlLine {
             .iter()
             .chain(self.segments.iter().flat_map(|s| &s.devices))
     }
+}
+
+/// Catalog data of hardware the import keeps without parameters.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedHardware {
+    /// Catalog name, used for devices without a name of their own.
+    pub name: String,
+    /// knxprod path to record on the device.
+    pub knxprod: Option<String>,
 }
 
 /// The product data of one device type.

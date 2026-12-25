@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use knx_core::{
     Area, DeviceInstance, DeviceRef, GroupAddressEntry, GroupObjectLink, Line, ObjectSettings, ParameterValue,
-    Priority, Project, Space,
+    Priority, Project, Space, UnassignedDevice,
 };
-use knx_proj::export::{export, ExportDevice};
-use knx_proj::{ProjectFile, ResolvedProduct};
+use knx_proj::export::{export, ExportDevice, ExportHardware};
+use knx_proj::{ProjectFile, ResolvedHardware, ResolvedProduct};
 
 const BE: (&str, &str) = ("MDT_KP_BE_02_Universal_Interface_V32a.knxprod", "M-0083_H-182-0_HP-00B6-32-9642");
 const AKU: (&str, &str) = ("MDT_KP_AKU_03_Universal_Actuator_V41a.knxprod", "M-0083_H-287-1_HP-00C5-41-204E");
@@ -109,12 +109,36 @@ fn project() -> Project {
             number: Some("1".into()),
             usage: None,
             description: None,
-            devices: vec!["1.1.1".parse().unwrap(), "1.1.2".parse().unwrap()],
+            devices: vec![
+                "1.1.1".parse().unwrap(),
+                "1.1.2".parse().unwrap(),
+                "DI-90".parse().unwrap(),
+                "DI-91".parse().unwrap(),
+            ],
             spaces: vec![],
         }],
     }];
+    // Devices without an address: one on line 1.1, one on no line.
+    let unassigned = |id: &str, line: Option<&str>, h2p: &str| UnassignedDevice {
+        id: id.into(),
+        line: line.map(|l| l.parse().unwrap()),
+        name: format!("spare {id}"),
+        hardware: h2p.into(),
+        knxprod: None,
+        product: None,
+        description: Some("in the cupboard".into()),
+        comment: None,
+        serial_number: None,
+    };
+    p.unassigned = vec![unassigned("DI-90", Some("1.1"), BE.1), unassigned("DI-91", None, AKU.1)];
     p.sort();
     p
+}
+
+fn hardware(dir: &Path, h2p: &str) -> anyhow::Result<ResolvedHardware> {
+    let kp = knx_prod::KnxProd::open(dir.join(format!("{h2p}.knxprod")))?;
+    let name = kp.products.iter().find(|p| p.hardware2program_ref_id.as_deref() == Some(h2p)).unwrap().name.clone();
+    Ok(ResolvedHardware { name, knxprod: None })
 }
 
 fn resolve(file: &ProjectFile, dir: &Path, h2p: &str) -> anyhow::Result<ResolvedProduct> {
@@ -159,15 +183,28 @@ fn export_and_import_again() {
             }
         })
         .collect();
+    let hardware_list: Vec<ExportHardware> = project
+        .unassigned
+        .iter()
+        .map(|u| {
+            let (path, _, product) = &kps[u.hardware.as_str()];
+            ExportHardware {
+                key: knx_core::DeviceKey::Id(u.id.clone()),
+                knxprod: path.clone(),
+                product: product.product_ref_id.clone().unwrap(),
+                product_name: product.name.clone(),
+            }
+        })
+        .collect();
 
     let dir = std::env::temp_dir().join(format!("knx-proj-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("export.knxproj");
-    let warnings = export(&project, &devices, None, &file).unwrap();
+    let warnings = export(&project, &devices, &hardware_list, None, &file).unwrap();
     assert_eq!(warnings, ["no signing key: ETS does not import an unsigned project"]);
 
     let opened = ProjectFile::open(&file).unwrap();
-    let imported = opened.convert(|h2p| resolve(&opened, &dir, h2p)).unwrap();
+    let imported = opened.convert(|h2p| resolve(&opened, &dir, h2p), |h2p, _| hardware(&dir, h2p)).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(imported.warnings, Vec::<String>::new());
 
@@ -176,6 +213,10 @@ fn export_and_import_again() {
     assert_eq!(back.groups, project.groups);
     assert_eq!(back.devices, project.devices);
     assert_eq!(back.locations, project.locations);
+    let kept: Vec<_> = back.unassigned.iter().map(|u| (&u.id, u.line, &u.name, &u.description)).collect();
+    let orig: Vec<_> = project.unassigned.iter().map(|u| (&u.id, u.line, &u.name, &u.description)).collect();
+    assert_eq!(kept, orig);
+    assert!(back.unassigned.iter().all(|u| u.product.is_some()));
     // The export adds the backbone and the main line ETS needs, and the main
     // and middle groups of the addresses.
     let line = &back.topology.iter().find(|a| a.number == 1).unwrap().lines.iter().find(|l| l.number == 1).unwrap();

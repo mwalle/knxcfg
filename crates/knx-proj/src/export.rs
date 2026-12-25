@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use knx_core::{
-    Area, DeviceInstance, Line, GroupAddress, GroupAddressStyle, GroupRange, IndividualAddress, Medium, Project, Space,
+    Area, DeviceInstance, DeviceKey, Line, LineAddress, GroupAddress, GroupAddressStyle, GroupRange, IndividualAddress,
+    Medium, Project, Space,
 };
 use knx_prod::eval::{full_key, short_key};
 use knx_prod::tables;
@@ -41,6 +42,28 @@ pub struct ExportDevice<'a> {
     /// The product's name: a device named like its product gets no name of its
     /// own in the project, as in ETS.
     pub product_name: String,
+}
+
+/// A device exported without parameters and links: hardware without an
+/// application program, or a device without an address (`unassigned.yaml`).
+pub struct ExportHardware {
+    pub key: DeviceKey,
+    /// The knxprod whose catalog lists the device's hardware.
+    pub knxprod: PathBuf,
+    /// `ProductRefId` of the device.
+    pub product: String,
+    /// The product's name (see [`ExportDevice::product_name`]).
+    pub product_name: String,
+}
+
+/// The texts of a device element, for [`Writer::bare_device`].
+struct BareFields<'a> {
+    address: Option<u8>,
+    name: &'a str,
+    hardware: &'a str,
+    comment: Option<&'a str>,
+    description: Option<&'a str>,
+    serial_number: Option<&'a str>,
 }
 
 /// Makes the `<dir>.signature` of one directory of the archive.
@@ -69,6 +92,7 @@ pub fn read_signing_key(path: &Path) -> Result<RsaPrivateKey> {
 pub fn export(
     project: &Project,
     devices: &[ExportDevice],
+    hardware: &[ExportHardware],
     signer: Option<&dyn DirectorySigner>,
     dest: &Path,
 ) -> Result<Vec<String>> {
@@ -76,11 +100,11 @@ pub fn export(
     let id = project_id(&project.meta.name);
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
-    let (installation, last_puid) = Writer::new(&id).installation(project, devices, &mut warnings)?;
+    let (installation, last_puid) = Writer::new(&id).installation(project, devices, hardware, &mut warnings)?;
     files.insert(format!("{id}/0.xml"), installation.into_bytes());
     files.insert(format!("{id}/project.xml"), project_xml(project, &id, last_puid).into_bytes());
 
-    product_files(devices, &mut files)?;
+    product_files(devices, hardware, &mut files)?;
 
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     for name in files.keys() {
@@ -179,8 +203,8 @@ struct Writer {
     id: String,
     puid: u32,
     out: String,
-    /// Device id by individual address, for the building structure.
-    device_ids: HashMap<IndividualAddress, String>,
+    /// Device id by key, for the building structure.
+    device_ids: HashMap<DeviceKey, String>,
     /// `GA-n` by group address, for links.
     ga_ids: HashMap<GroupAddress, String>,
 }
@@ -204,7 +228,13 @@ impl Writer {
     }
 
     /// `0.xml` and the last `Puid` used.
-    fn installation(mut self, project: &Project, devices: &[ExportDevice], warnings: &mut Vec<String>) -> Result<(String, u32)> {
+    fn installation(
+        mut self,
+        project: &Project,
+        devices: &[ExportDevice],
+        hardware: &[ExportHardware],
+        warnings: &mut Vec<String>,
+    ) -> Result<(String, u32)> {
         let mut gas: Vec<GroupAddress> = project.groups.iter().map(|g| g.ga).collect();
         gas.sort();
         for (i, ga) in gas.iter().enumerate() {
@@ -215,7 +245,7 @@ impl Writer {
         self.line(1, &format!("<Project Id=\"{}\">", self.id));
         self.line(2, "<Installations>");
         self.line(3, "<Installation Name=\"\" BCUKey=\"4294967295\" IPRoutingLatencyTolerance=\"2000\">");
-        self.topology(project, devices, warnings)?;
+        self.topology(project, devices, hardware, warnings)?;
         if !project.locations.is_empty() {
             self.line(4, "<Locations>");
             let mut n = 0;
@@ -232,12 +262,57 @@ impl Writer {
         Ok((self.out, self.puid))
     }
 
-    fn topology(&mut self, project: &Project, devices: &[ExportDevice], warnings: &mut Vec<String>) -> Result<()> {
+    fn topology(
+        &mut self,
+        project: &Project,
+        devices: &[ExportDevice],
+        hardware: &[ExportHardware],
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
         let by_ia: HashMap<IndividualAddress, &ExportDevice> = devices.iter().map(|d| (d.ia, d)).collect();
+        let bare: HashMap<&DeviceKey, &ExportHardware> = hardware.iter().map(|h| (&h.key, h)).collect();
         let instances: HashMap<IndividualAddress, &DeviceInstance> = project.devices.iter().map(|d| (d.ia, d)).collect();
-        let (mut areas, mut lines, mut dis) = (0, 0, 0);
+        let (mut areas, mut lines) = (0, 0);
+        // A device without an address keeps an id `DI-<n>` (the one an
+        // import gave it), the others are numbered around these.
+        let kept: HashMap<&str, u32> = project
+            .unassigned
+            .iter()
+            .filter_map(|u| Some((u.id.as_str(), u.id.strip_prefix("DI-")?.parse().ok()?)))
+            .collect();
+        let reserved: BTreeSet<u32> = kept.values().copied().collect();
+        let mut dis = 0;
+        let mut next_di = || loop {
+            dis += 1;
+            if !reserved.contains(&dis) {
+                break dis;
+            }
+        };
+        let unassigned_id = |u: &knx_core::UnassignedDevice, next: &mut dyn FnMut() -> u32| {
+            kept.get(u.id.as_str()).copied().unwrap_or_else(|| next())
+        };
+        // The lines of devices without an address must exist.
+        let mut topology = project.topology.clone();
+        for at in project.unassigned.iter().filter_map(|u| u.line) {
+            let area = match topology.iter().position(|a| a.number == at.area) {
+                Some(i) => &mut topology[i],
+                None => {
+                    topology.push(Area { number: at.area, name: format!("Area {}", at.area), lines: vec![] });
+                    topology.last_mut().unwrap()
+                }
+            };
+            if !area.lines.iter().any(|l| l.number == at.line) {
+                area.lines.push(Line {
+                    number: at.line,
+                    name: format!("Line {}", at.line),
+                    medium: None,
+                    description: None,
+                    devices: vec![],
+                });
+            }
+        }
         self.line(4, "<Topology>");
-        for area in &complete_topology(&project.topology) {
+        for area in &complete_topology(&topology) {
             areas += 1;
             let puid = self.next_puid();
             self.line(
@@ -265,29 +340,103 @@ impl Writer {
                     line.number,
                     attr(&line.name)
                 );
-                if line.devices.is_empty() {
+                let here = LineAddress { area: area.number, line: line.number };
+                let unaddressed: Vec<_> = project.unassigned.iter().filter(|u| u.line == Some(here)).collect();
+                if line.devices.is_empty() && unaddressed.is_empty() {
                     self.line(6, &format!("{open} />"));
                     continue;
                 }
                 self.line(6, &format!("{open}>"));
                 for d in &line.devices {
                     let Some(dev) = by_ia.get(&d.ia) else {
-                        warnings.push(format!("{}: no product data, the device is not exported", d.ia));
+                        let key = DeviceKey::Ia(d.ia);
+                        let Some(h) = bare.get(&key) else {
+                            warnings.push(format!("{}: no product data, the device is not exported", d.ia));
+                            continue;
+                        };
+                        let id = format!("{}-0_DI-{}", self.id, next_di());
+                        self.device_ids.insert(key, id.clone());
+                        let fields = BareFields {
+                            address: Some(d.ia.device),
+                            name: &d.name,
+                            hardware: &d.hardware,
+                            comment: d.comment.as_deref(),
+                            description: d.description.as_deref(),
+                            serial_number: d.serial_number.as_deref(),
+                        };
+                        self.bare_device(7, &id, h, &fields);
                         continue;
                     };
-                    dis += 1;
-                    let id = format!("{}-0_DI-{dis}", self.id);
-                    self.device_ids.insert(d.ia, id.clone());
+                    let id = format!("{}-0_DI-{}", self.id, next_di());
+                    self.device_ids.insert(DeviceKey::Ia(d.ia), id.clone());
                     let empty = DeviceInstance { ia: d.ia, parameters: vec![], links: vec![], objects: vec![] };
                     let instance = instances.get(&d.ia).copied().unwrap_or(&empty);
                     self.device(&id, d, dev, instance, warnings)?;
+                }
+                for u in unaddressed {
+                    let id = format!("{}-0_DI-{}", self.id, unassigned_id(u, &mut next_di));
+                    self.unassigned_device(7, &id, u, &bare, warnings);
                 }
                 self.line(6, "</Line>");
             }
             self.line(5, "</Area>");
         }
+        let loose: Vec<_> = project.unassigned.iter().filter(|u| u.line.is_none()).collect();
+        if !loose.is_empty() {
+            self.line(5, "<UnassignedDevices>");
+            for u in loose {
+                let id = format!("{}-0_DI-{}", self.id, unassigned_id(u, &mut next_di));
+                self.unassigned_device(6, &id, u, &bare, warnings);
+            }
+            self.line(5, "</UnassignedDevices>");
+        }
         self.line(4, "</Topology>");
         Ok(())
+    }
+
+    fn unassigned_device(
+        &mut self,
+        depth: usize,
+        id: &str,
+        u: &knx_core::UnassignedDevice,
+        bare: &HashMap<&DeviceKey, &ExportHardware>,
+        warnings: &mut Vec<String>,
+    ) {
+        let key = DeviceKey::Id(u.id.clone());
+        let Some(h) = bare.get(&key) else {
+            warnings.push(format!("{}: no product data, the device is not exported", u.id));
+            return;
+        };
+        self.device_ids.insert(key, id.to_string());
+        let fields = BareFields {
+            address: None,
+            name: &u.name,
+            hardware: &u.hardware,
+            comment: u.comment.as_deref(),
+            description: u.description.as_deref(),
+            serial_number: u.serial_number.as_deref(),
+        };
+        self.bare_device(depth, id, h, &fields);
+    }
+
+    /// A device element without parameters and objects.
+    fn bare_device(&mut self, depth: usize, id: &str, h: &ExportHardware, f: &BareFields) {
+        let name = if f.name == h.product_name { "" } else { f.name };
+        let serial = f.serial_number.and_then(serial_base64);
+        let puid = self.next_puid();
+        let address = f.address.map(|a| format!(" Address=\"{a}\"")).unwrap_or_default();
+        let mut e = format!(
+            "<DeviceInstance Id=\"{id}\"{address} Name=\"{}\" ProductRefId=\"{}\" Hardware2ProgramRefId=\"{}\" \
+             Comment=\"{}\" Description=\"{}\"",
+            attr(name),
+            attr(&h.product),
+            attr(f.hardware),
+            attr(f.comment.unwrap_or("")),
+            attr(f.description.unwrap_or("")),
+        );
+        e.push_str(&opt_attr("SerialNumber", serial.as_deref()));
+        let _ = write!(e, " Puid=\"{puid}\" />");
+        self.line(depth, &e);
     }
 
     fn device(
@@ -421,13 +570,13 @@ impl Writer {
         for c in &s.spaces {
             self.space(c, depth + 1, n, warnings);
         }
-        for ia in &s.devices {
-            match self.device_ids.get(ia) {
+        for key in &s.devices {
+            match self.device_ids.get(key) {
                 Some(id) => {
                     let id = id.clone();
                     self.line(depth + 1, &format!("<DeviceInstanceRef RefId=\"{id}\" />"));
                 }
-                None => warnings.push(format!("{} {:?}: device {ia} is not exported", s.kind, s.name)),
+                None => warnings.push(format!("{} {:?}: device {key} is not exported", s.kind, s.name)),
             }
         }
         self.line(depth, "</Space>");
@@ -618,10 +767,18 @@ fn object_ref_id(ev: &Evaluation, scope: usize, ref_id: &str) -> String {
 /// Copy the product data the devices need: per manufacturer the merged
 /// `Catalog.xml` and `Hardware.xml`, the devices' application programs and
 /// other files (baggages), and the largest `knx_master.xml`.
-fn product_files(devices: &[ExportDevice], files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+fn product_files(
+    devices: &[ExportDevice],
+    hardware: &[ExportHardware],
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
     let mut by_knxprod: BTreeMap<&Path, BTreeSet<String>> = BTreeMap::new();
     for d in devices {
         by_knxprod.entry(d.knxprod.as_path()).or_default().insert(d.ap.id.clone());
+    }
+    // Only the catalog and hardware of these.
+    for h in hardware {
+        by_knxprod.entry(h.knxprod.as_path()).or_default();
     }
     let mut merged: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
     for (path, apps) in by_knxprod {

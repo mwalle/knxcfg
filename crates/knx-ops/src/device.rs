@@ -28,6 +28,12 @@ impl OpenDevice {
             .find(|d| d.ia == ia)
             .ok_or_else(|| anyhow!("device {ia} not found in topology"))?
             .clone();
+        if !knx_core::has_application(&device_ref.hardware) {
+            bail!(
+                "device {ia} ({}) has no application program: there is nothing to configure or download",
+                device_ref.name
+            );
+        }
         let instance = project
             .devices
             .iter()

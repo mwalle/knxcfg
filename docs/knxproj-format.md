@@ -83,8 +83,9 @@ GroupAddresses/GroupRanges/GroupRange/GroupRange/GroupAddress[@Id @Address @Name
   `TextArg`/`NumericArg`, and the import compares them because they set the object
   numbers. `@RepeatIndex` (`21x1`) is not understood.
 - `Topology/UnassignedDevices/DeviceInstance` holds devices on no line, without
-  `@Address`. These are reported and skipped. A device without an application has a
-  `Hardware2ProgramRefId` that stops at `..._HP`.
+  `@Address`. A device without an application has a `Hardware2ProgramRefId` that
+  stops at `..._HP`. The import keeps both, see "Devices without an address".
+- A `DeviceInstance` on a line may lack `@Address` too (not given one yet).
 - `Installation/Locations` replaces `Buildings`.
 
 ## Not seen in a real file
@@ -119,6 +120,30 @@ differ from the product: ETS writes the text it shows (project language,
 placeholders filled in, e.g. `Eingang A: ` for `Input {{ChNo}}: {{0}}`), so a
 text that matches the product's template in one of its languages counts as the
 product's.
+
+## Devices without an address
+
+Devices on no line, and devices on a line without `@Address`, go to
+`unassigned.yaml`: id, line (if any), name, hardware, product, knxprod,
+description, comment, serial number. The id is ETS's without the project part
+(`P-0191-0_DI-46` → `DI-46`), so importing a later version of the project keeps
+it; it may be renamed (a letter first, then letters, digits, `-`, `_`, `.`). A
+room's `devices:` in `locations.yaml` lists such a device by id, the others by
+address. Their parameters and links are not imported (a warning says so when
+ETS has some): they need an address, `knxcfg assign <id> <ia>` gives it one in
+the project.
+
+A device with an address but no application program (power supply, choke)
+stays on its line in `topology.yaml`, without a `devices/<ia>.yaml`; commands
+that configure or download it say it has no application program.
+
+The name, if ETS has none, and the knxprod come from a knxprod whose catalog
+lists the hardware (`knx_ops::products::find_hardware`); the import unpacks the
+manufacturer's catalog and hardware from the project when the store has none.
+
+The export writes a device without an address on its line without `Address`,
+or in `UnassignedDevices`, with the id `DI-<n>` it has (other ids get a free
+number), and copies the catalog and hardware of its knxprod.
 
 ## Not imported
 

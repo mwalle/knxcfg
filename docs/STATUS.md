@@ -41,7 +41,9 @@ D14 product store: project `vendor/` (default) + global
 - `knx-store` — YAML persistence, deterministic ordering; `save` removes the
   files of devices that are no longer in the project.
   Files: `knx.yaml`, `topology.yaml`, `groups.yaml`, `devices/<ia>.yaml`, and
-  `ranges.yaml`/`locations.yaml` when the project has group ranges or spaces.
+  `ranges.yaml`/`locations.yaml`/`unassigned.yaml` when the project has group
+  ranges, spaces or devices without an address (`DeviceKey`: a location lists
+  `1.1.5` or `DI-46`; see `docs/knxproj-format.md`).
 - `knx-prod` — knxprod parser and download builder:
   - `eval` — **the** parameter evaluator used by form, memory and tables:
     all matching `when`s, comparison tests, `ParameterRef/@Value` defaults,
@@ -122,6 +124,7 @@ knxcfg catalog [<file>]                        # list store products (or one fil
 knxcfg knxprod-text <file>                     # a knxprod as text, for git's diff.knxprod.textconv
 knxcfg group-add <ga> [--name N] [--dpt D]     group-rm <ga> [--force]
 knxcfg add <h2p> <ia> [--name N] [--knxprod F] rm <ia>
+knxcfg assign <id> <ia>                        # a device without an address (unassigned.yaml) gets <ia> in the project
 knxcfg link <ia> <object> <ga> [--send]        unlink <ia> <object> <ga>
 knxcfg device-set <ia> <param> <value>         # validated; P-3 or MD-2_M-2/MD-2_P-26
 knxcfg object-set <ia> <object> <setting> <value>  # flag on/off/default, priority low/high/alert/default

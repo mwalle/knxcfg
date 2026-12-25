@@ -139,6 +139,24 @@ pub fn resolve(
     )
 }
 
+/// The knxprod with the catalog entry of `h2p`, for hardware exported or
+/// shown without an application program: the recorded path if it exists,
+/// else [`find_hardware`].
+pub fn resolve_hardware(h2p: &str, project: Option<&Path>, recorded: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = recorded {
+        let p = match project {
+            Some(dir) if p.is_relative() => dir.join(p),
+            _ => p.to_path_buf(),
+        };
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    find_hardware(h2p, project)?.ok_or_else(|| {
+        anyhow::anyhow!("no knxprod lists {h2p}; import one with `knxcfg import-product <file>`")
+    })
+}
+
 /// Search the project's `vendor/` directory, then the global store.
 pub fn find(h2p: &str, project: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(dir) = project {
@@ -147,6 +165,25 @@ pub fn find(h2p: &str, project: Option<&Path>) -> Result<Option<PathBuf>> {
         }
     }
     find_in_dir(&global_store_dir(), h2p)
+}
+
+/// The knxprod whose catalog lists `h2p`, for hardware without an
+/// application program (see [`find`] for the others): the project's
+/// `vendor/` first, then the global store, the first file by name.
+pub fn find_hardware(h2p: &str, project: Option<&Path>) -> Result<Option<PathBuf>> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = project {
+        dirs.push(vendor_dir(dir));
+    }
+    dirs.push(global_store_dir());
+    for dir in dirs {
+        for f in knxprod_files(&dir)? {
+            if open(&f)?.lists(h2p) {
+                return Ok(Some(f));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Sorted `.knxprod` files in a directory (empty if it does not exist).
