@@ -638,6 +638,7 @@ dependencies = [
  "knx-store",
  "knx-transport",
  "ratatui",
+ "serde_json",
  "serde_yaml",
 ]
 
@@ -1089,6 +1090,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.139"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "Could not get crate checksum"
+dependencies = [
+ "itoa",
+ "memchr",
+ "ryu",
+ "serde",
 ]
 
 [[package]]

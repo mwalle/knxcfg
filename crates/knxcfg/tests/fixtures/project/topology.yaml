@@ -1,0 +1,10 @@
+- number: 1
+  name: Area 1
+  lines:
+  - number: 1
+    name: Line 1
+    devices:
+    - ia: 1.1.1
+      name: Binary input hall
+      hardware: M-0083_H-182-0_HP-00B6-32-9642
+      knxprod: vendor/MDT_KP_BE_02_Universal_Interface_V32a.knxprod

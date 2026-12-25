@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 mod bus;
 mod ets_sign;
+mod rpc;
 mod tui;
 
 #[derive(Parser)]
@@ -24,6 +25,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve the project over JSON lines on stdin/stdout (docs/rpc.md)
+    Rpc {
+        /// Default bus interface for jobs (KNXnet/IP address or /dev/hidrawN)
+        #[arg(long)]
+        interface: Option<PathBuf>,
+    },
     /// Create a new empty project directory
     Init { dir: PathBuf },
     /// Print the contents of the project (current dir or above)
@@ -274,6 +281,7 @@ fn main() -> Result<()> {
     let Cli { project, command } = Cli::parse();
     match command {
         Cmd::Init { dir } => cmd_init(&dir),
+        Cmd::Rpc { interface } => rpc::run(resolve_project(project.as_deref())?, interface),
         Cmd::List => cmd_list(&resolve_project(project.as_deref())?),
         Cmd::ImportProduct { files, global } => {
             let dest = if global {

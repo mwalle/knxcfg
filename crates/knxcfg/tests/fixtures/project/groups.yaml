@@ -1,0 +1,6 @@
+- ga: 0/0/10
+  name: Hall light
+  dpt: DPST-1-1
+- ga: 0/0/11
+  name: Hall light status
+  dpt: DPST-1-1
