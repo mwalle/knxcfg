@@ -132,8 +132,13 @@ Recommended: 1 now (it is small), 3 behind `import --loaded-from-ets`, 2 later.
 - **Device replaced:** `prog-ia --serial` with another serial number than
   `loaded/` has drops the state. A device that answers with another serial
   during a download too.
-- **Device removed, or address changed:** `rm` removes `loaded/<ia>.yaml`; a
-  device moved to a new address counts as never downloaded there.
+- **Device removed:** `rm` removes it, and with it `loaded/<ia>.yaml`.
+- **Address changed:** `knxcfg assign <ia> <new-ia>` keeps the device's
+  configuration, so its state moves to `loaded/<new-ia>.yaml` with
+  `address: false`: only `prog-ia` is due, the application, parameters and
+  tables in the device are still right (the address table's slot for the
+  individual address is written as `00 00`, like ETS does, see
+  `knx_prod::tables`).
 - **knxcfg changes how it encodes:** every device affected shows as changed,
   although the device would do the same. `status` says so when `by:` is an
   older knxcfg, and `knxcfg loaded accept <ia>` (after a `read` that matches)
@@ -148,8 +153,8 @@ Recommended: 1 now (it is small), 3 behind `import --loaded-from-ets`, 2 later.
 1. `knx_ops::loaded`: digests from `Prepared`, read and write
    `loaded/<ia>.yaml` through the store (a new file family next to
    `devices/`, same lock and atomic writes).
-2. Record in `download::send` (CLI and rpc job) and in `prog-ia`; drop it in
-   `rm`.
+2. Record in `download::send` (CLI and rpc job) and in `prog-ia`; move it in
+   `assign`, drop it in `rm`.
 3. `knxcfg status`, `download --changed`.
 4. `read` records on a match; `loaded accept`.
 5. rpc `project.get` field, web UI badge.

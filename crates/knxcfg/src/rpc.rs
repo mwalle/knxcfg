@@ -202,7 +202,12 @@ impl Server {
             }
             "device.remove" => {
                 let store = self.store(p, "topology.yaml")?;
-                let ia = project::remove_device(&store, p.str("ia")?)?;
+                let key = project::remove_device(&store, p.str("ia")?)?;
+                self.changed(json!({"ia": key.to_string()}), vec![])
+            }
+            "device.assign" => {
+                let store = self.store(p, "topology.yaml")?;
+                let ia = project::assign_address(&store, p.str("ia")?, p.str("to")?)?;
                 self.changed(json!({"ia": ia.to_string()}), vec![])
             }
             "device.update" => {

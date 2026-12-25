@@ -119,60 +119,98 @@ fn line_mut(project: &mut Project, ia: IndividualAddress) -> &mut Line {
     }
 }
 
-/// Give the device without an address `id` the address `ia`: it moves from
-/// `unassigned.yaml` to its line in the topology, and the locations refer
-/// to it by `ia` from now on. A device with an application program starts
-/// with the product's defaults (`devices/<ia>.yaml`). This changes the
-/// project only; `knxcfg prog-ia` gives the device the address.
-pub fn assign_address(store: &Store, id: &str, ia: &str) -> Result<IndividualAddress> {
-    let ia = parse_ia(ia)?;
-    device::check_device_address(ia)?;
+/// The device `key` (an individual address, or the id of a device without
+/// one) gets the individual address `new`. It keeps everything else: its
+/// line in the topology follows the address, its parameters and links move
+/// to `devices/<new>.yaml`, and the locations refer to it by `new`. A device
+/// without an address leaves `unassigned.yaml`; with an application program
+/// it starts with the product's defaults. This changes the project only;
+/// `knxcfg prog-ia` loads the address into the device.
+pub fn assign_address(store: &Store, key: &str, new: &str) -> Result<IndividualAddress> {
+    let key = parse_key(key)?;
+    let new = parse_ia(new)?;
+    device::check_device_address(new)?;
     store.modify(|project| {
-        if project.device_ref(ia).is_some() {
-            bail!("device {ia} already exists");
+        if key == DeviceKey::Ia(new) {
+            return Ok(new);
         }
-        let i = project
-            .unassigned
-            .iter()
-            .position(|u| u.id == id)
-            .ok_or_else(|| anyhow!("no device without an address has the id {id}"))?;
-        let u = project.unassigned.remove(i);
-        if knx_core::has_application(&u.hardware) && !project.devices.iter().any(|d| d.ia == ia) {
-            project.devices.push(DeviceInstance { ia, parameters: vec![], links: vec![], objects: vec![] });
+        if project.device_ref(new).is_some() {
+            bail!("device {new} already exists");
         }
-        line_mut(project, ia).devices.push(DeviceRef {
-            ia,
-            name: u.name,
-            hardware: u.hardware,
-            application: None,
-            knxprod: u.knxprod,
-            product: u.product,
-            description: u.description,
-            comment: u.comment,
-            serial_number: u.serial_number,
-        });
-        project.rekey_locations(&DeviceKey::Id(u.id), Some(&DeviceKey::Ia(ia)));
-        Ok(ia)
+        let mut d = match &key {
+            DeviceKey::Ia(old) => {
+                let line = line_mut(project, *old);
+                let i = line.devices.iter().position(|d| d.ia == *old).ok_or_else(|| anyhow!("device {old} not found"))?;
+                let d = line.devices.remove(i);
+                if let Some(instance) = project.devices.iter_mut().find(|d| d.ia == *old) {
+                    instance.ia = new;
+                }
+                d
+            }
+            DeviceKey::Id(id) => {
+                let i = project
+                    .unassigned
+                    .iter()
+                    .position(|u| &u.id == id)
+                    .ok_or_else(|| anyhow!("no device without an address has the id {id}"))?;
+                let u = project.unassigned.remove(i);
+                if knx_core::has_application(&u.hardware) && !project.devices.iter().any(|d| d.ia == new) {
+                    project.devices.push(DeviceInstance { ia: new, parameters: vec![], links: vec![], objects: vec![] });
+                }
+                DeviceRef {
+                    ia: new,
+                    name: u.name,
+                    hardware: u.hardware,
+                    application: None,
+                    knxprod: u.knxprod,
+                    product: u.product,
+                    description: u.description,
+                    comment: u.comment,
+                    serial_number: u.serial_number,
+                }
+            }
+        };
+        d.ia = new;
+        line_mut(project, new).devices.push(d);
+        project.rekey_locations(&key, Some(&DeviceKey::Ia(new)));
+        Ok(new)
     })
 }
 
-pub fn remove_device(store: &Store, ia: &str) -> Result<IndividualAddress> {
-    let ia = parse_ia(ia)?;
+fn parse_key(s: &str) -> Result<DeviceKey> {
+    s.parse().with_context(|| format!("invalid device {s} (an individual address like 1.1.5, or an id like DI-46)"))
+}
+
+/// Remove the device `key` (an individual address or the id of a device
+/// without one): from the topology or `unassigned.yaml`, with its
+/// `devices/<ia>.yaml`, and from the locations.
+pub fn remove_device(store: &Store, key: &str) -> Result<DeviceKey> {
+    let key = parse_key(key)?;
     store.modify(|project| {
-        let mut removed = false;
-        for area in &mut project.topology {
-            for line in &mut area.lines {
-                let before = line.devices.len();
-                line.devices.retain(|d| d.ia != ia);
-                removed |= line.devices.len() != before;
+        let removed = match &key {
+            DeviceKey::Ia(ia) => {
+                let mut removed = false;
+                for area in &mut project.topology {
+                    for line in &mut area.lines {
+                        let before = line.devices.len();
+                        line.devices.retain(|d| d.ia != *ia);
+                        removed |= line.devices.len() != before;
+                    }
+                }
+                project.devices.retain(|d| d.ia != *ia);
+                removed
             }
-        }
-        project.devices.retain(|d| d.ia != ia);
+            DeviceKey::Id(id) => {
+                let before = project.unassigned.len();
+                project.unassigned.retain(|u| &u.id != id);
+                project.unassigned.len() != before
+            }
+        };
         if !removed {
-            bail!("device {ia} not found");
+            bail!("device {key} not found");
         }
-        project.rekey_locations(&DeviceKey::Ia(ia), None);
-        Ok(ia)
+        project.rekey_locations(&key, None);
+        Ok(key.clone())
     })
 }
 
@@ -659,7 +697,14 @@ mod tests {
         assert_eq!(p.locations[0].devices, vec![DeviceKey::Ia(ia)]);
         assert!(!dir.join("unassigned.yaml").exists());
 
-        remove_device(&store, "1.1.5").unwrap();
+        // A new address keeps the device and its place.
+        let ia = assign_address(&store, "1.1.5", "1.2.7").unwrap();
+        let p = store.read().unwrap().project;
+        assert!(p.device_ref("1.1.5".parse().unwrap()).is_none());
+        assert_eq!(p.device_ref(ia).unwrap().serial_number.as_deref(), Some("0162:00000001"));
+        assert_eq!(p.locations[0].devices, vec![DeviceKey::Ia(ia)]);
+
+        remove_device(&store, "1.2.7").unwrap();
         assert!(store.read().unwrap().project.locations[0].devices.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }

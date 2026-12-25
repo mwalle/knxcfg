@@ -93,14 +93,20 @@ enum Cmd {
         #[arg(long)]
         knxprod: Option<PathBuf>,
     },
-    /// Remove a device from the topology
-    Rm { ia: String },
-    /// Give a device without an address (unassigned.yaml) its individual
-    /// address in the project; `prog-ia` then loads it into the device
+    /// Remove a device from the project
+    Rm {
+        /// Individual address, e.g. 1.1.5, or the id of a device without
+        /// one, e.g. DI-46 (see `knxcfg list`)
+        device: String,
+    },
+    /// Assign a device an individual address in the project: a device
+    /// without one, or a new one, keeping its configuration; `prog-ia` then
+    /// loads the address into the device
     Assign {
-        /// Id of the device, e.g. DI-46 (see `knxcfg list`)
-        id: String,
-        /// Individual address, e.g. 1.1.5
+        /// Individual address, e.g. 1.1.5, or the id of a device without
+        /// one, e.g. DI-46 (see `knxcfg list`)
+        device: String,
+        /// New individual address, e.g. 1.1.7
         ia: String,
     },
     /// Add a group address
@@ -356,14 +362,21 @@ fn main() -> Result<()> {
             let file = product_store::resolve(&h2p, Some(&dir), None, knxprod.as_deref())?;
             cmd_add(&dir, &file, &h2p, &ia, name.as_deref())
         }
-        Cmd::Rm { ia } => {
+        Cmd::Rm { device } => {
             let dir = resolve_project(project.as_deref())?;
-            cmd_rm(&dir, &ia)
+            cmd_rm(&dir, &device)
         }
-        Cmd::Assign { id, ia } => {
+        Cmd::Assign { device, ia } => {
             let dir = resolve_project(project.as_deref())?;
-            let ia = project::assign_address(&Store::new(&dir), &id, &ia)?;
-            println!("{id} is {ia} now");
+            let store = Store::new(&dir);
+            let ia = project::assign_address(&store, &device, &ia)?;
+            let project = store.read()?.project;
+            match project.device_ref(ia) {
+                Some(d) if knx_core::has_application(&d.hardware) => {
+                    println!("{device} is {ia} now; `knxcfg prog-ia {ia}` loads the address into the device")
+                }
+                _ => println!("{device} is {ia} now"),
+            }
             Ok(())
         }
         Cmd::GroupAdd { ga, name, dpt } => {
@@ -1058,9 +1071,9 @@ fn cmd_add(dir: &Path, knxprod_path: &Path, h2p: &str, ia_str: &str, name: Optio
     Ok(())
 }
 
-fn cmd_rm(dir: &Path, ia_str: &str) -> Result<()> {
-    let ia = project::remove_device(&Store::new(dir), ia_str)?;
-    println!("Removed {ia}");
+fn cmd_rm(dir: &Path, device: &str) -> Result<()> {
+    let key = project::remove_device(&Store::new(dir), device)?;
+    println!("Removed {key}");
     Ok(())
 }
 

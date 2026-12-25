@@ -71,7 +71,7 @@ file must not exist yet.
 | methods | file `rev` refers to |
 |---|---|
 | `group.*` | `groups.yaml` |
-| `device.add`, `device.remove`, `device.update` | `topology.yaml` |
+| `device.add`, `device.remove`, `device.update`, `device.assign` | `topology.yaml` |
 | `device.set`, `link.*`, `object.*`, `readback.save` | `devices/<ia>.yaml` |
 
 A successful change returns `"rev"`, the project's revision afterwards.
@@ -163,8 +163,9 @@ Each returns `{"rev": ..., "warnings": [...]}` plus what is listed.
 | `group.update` | `ga`, `name?`, `dpt?`, `unfiltered?`, `description?`, `comment?` (`""` clears) | `ga` |
 | `group.remove` | `ga`, `force?` (also remove its links) | `ga`, `removed_links` |
 | `device.add` | `h2p`, `ia`, `name?` | `ia`, `product` |
-| `device.remove` | `ia` | `ia` |
+| `device.remove` | `ia` (or the id of a device without one) | `ia` |
 | `device.update` | `ia`, `name?`, `description?`, `comment?` | `ia` |
+| `device.assign` | `ia` (or the id of a device without one), `to`: the new address, configuration kept | `ia` (the new one) |
 | `device.set` | `ia`, `values` (`{"P-12": "5", ...}`, applied in order, all or none) | `ia`, `set` (`[{param, value, is_default}]`) |
 | `link.add` | `ia`, `object`, `ga`, `send?` | |
 | `link.remove` | `ia`, `object`, `ga` | |

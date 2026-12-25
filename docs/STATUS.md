@@ -123,8 +123,8 @@ knxcfg import-product <file...> [--global]    # copy knxprod into vendor/ (defau
 knxcfg catalog [<file>]                        # list store products (or one file)
 knxcfg knxprod-text <file>                     # a knxprod as text, for git's diff.knxprod.textconv
 knxcfg group-add <ga> [--name N] [--dpt D]     group-rm <ga> [--force]
-knxcfg add <h2p> <ia> [--name N] [--knxprod F] rm <ia>
-knxcfg assign <id> <ia>                        # a device without an address (unassigned.yaml) gets <ia> in the project
+knxcfg add <h2p> <ia> [--name N] [--knxprod F] rm <ia|id>
+knxcfg assign <ia|id> <new-ia>                 # (new) address in the project, configuration kept; prog-ia loads it
 knxcfg link <ia> <object> <ga> [--send]        unlink <ia> <object> <ga>
 knxcfg device-set <ia> <param> <value>         # validated; P-3 or MD-2_M-2/MD-2_P-26
 knxcfg object-set <ia> <object> <setting> <value>  # flag on/off/default, priority low/high/alert/default
