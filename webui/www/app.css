@@ -240,3 +240,18 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .toast.error { background: var(--danger); }
 .toast.warn { background: #6B4E12; }
 @media (min-width: 900px) { .toasts { left: auto; right: 24px; bottom: 24px; align-items: flex-end; } }
+
+/* A device that needs a download (D, P for partial) or its address (A). */
+.due {
+  display: inline-block;
+  margin-left: 0.4em;
+  padding: 0 0.35em;
+  border-radius: 0.6em;
+  font-size: 0.75em;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #fff;
+  background: #c77700;
+  vertical-align: middle;
+}
+.due.bad { background: #b3261e; }

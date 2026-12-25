@@ -184,6 +184,18 @@ struct XmlDevice {
     comment: String,
     #[serde(rename = "@SerialNumber", default)]
     serial_number: String,
+    #[serde(rename = "@ApplicationProgramLoaded", default)]
+    application_loaded: bool,
+    #[serde(rename = "@CommunicationPartLoaded", default)]
+    communication_loaded: bool,
+    #[serde(rename = "@IndividualAddressLoaded", default)]
+    address_loaded: bool,
+    #[serde(rename = "@MediumConfigLoaded", default)]
+    medium_loaded: bool,
+    #[serde(rename = "@ParametersLoaded", default)]
+    parameters_loaded: bool,
+    #[serde(rename = "@LastDownload", default)]
+    last_download: String,
     #[serde(rename = "ParameterInstanceRefs", default)]
     parameters: Option<ParameterInstanceRefs>,
     #[serde(rename = "ComObjectInstanceRefs", default)]
@@ -587,6 +599,7 @@ impl ProjectFile {
 
         let mut products: HashMap<String, ResolvedProduct> = HashMap::new();
         let mut checks = Vec::new();
+        let mut loaded = Vec::new();
         let mut couplers = Vec::new();
         let mut seen = HashSet::new();
         for xml_area in self.installation.topology.iter().flat_map(|t| &t.areas) {
@@ -669,6 +682,16 @@ impl ProjectFile {
                     });
                     device_ids.insert(&dev.id, DeviceKey::Ia(ia));
                     project.devices.push(converted.instance);
+                    loaded.push(EtsLoaded {
+                        ia,
+                        application: dev.application_loaded,
+                        tables: dev.communication_loaded,
+                        address: dev.address_loaded,
+                        medium: dev.medium_loaded,
+                        parameters: dev.parameters_loaded,
+                        last_download: ets_time(&dev.last_download),
+                        serial_number: serial_number(&dev.serial_number),
+                    });
                 }
                 area.lines.push(line);
             }
@@ -701,7 +724,7 @@ impl ProjectFile {
         let spaces = self.installation.locations.iter().flat_map(|l| &l.spaces);
         project.locations = spaces.map(|s| space(s, &device_ids, &mut warnings)).collect();
         project.sort();
-        Ok(Imported { project, warnings, checks })
+        Ok(Imported { project, warnings, checks, loaded })
     }
 
     /// All group addresses with the ids they are referenced by.
@@ -839,6 +862,32 @@ pub struct Imported {
     /// What could not be carried over exactly, or looks wrong.
     pub warnings: Vec<String>,
     pub checks: Vec<DeviceCheck>,
+    /// What ETS says it loaded, for the devices with an application.
+    pub loaded: Vec<EtsLoaded>,
+}
+
+/// ETS's record of what is loaded in a device: its `*Loaded` flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EtsLoaded {
+    pub ia: IndividualAddress,
+    pub application: bool,
+    /// `CommunicationPartLoaded`: the tables.
+    pub tables: bool,
+    pub address: bool,
+    pub medium: bool,
+    pub parameters: bool,
+    /// `LastDownload`, to the second (`2026-11-14T21:55:07Z`).
+    pub last_download: Option<String>,
+    pub serial_number: Option<String>,
+}
+
+/// ETS's time `2026-11-14T21:55:07.3079844Z` to the second.
+fn ets_time(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.len() < 19 || !s.is_char_boundary(19) {
+        return None;
+    }
+    Some(format!("{}Z", &s[..19]))
 }
 
 /// How one imported device compares with ETS's own results.

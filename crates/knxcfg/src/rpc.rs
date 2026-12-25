@@ -277,6 +277,7 @@ impl Server {
             }
 
             "download.start" => self.download_start(p),
+            "state.get" => self.state_get(),
             "readback.start" => self.readback_start(p),
             "readback.save" => self.readback_save(p),
             "device_info.start" => {
@@ -310,9 +311,11 @@ impl Server {
                 }
                 let wait = Duration::from_secs(p.opt_u64("wait")?.unwrap_or(60));
                 let interface = self.interface(p)?;
+                let dir = self.dir.clone();
                 self.start_job(0, move |_, report| {
                     let mut t = bus::open(interface.as_deref())?;
                     let summary = bus::prog_ia(&mut *t, ia, serial.as_deref(), wait, &mut |m| report.log(m))?;
+                    knx_ops::state::record_prog_ia(&dir, ia, serial.as_deref())?;
                     Ok(json!({"ia": ia.to_string(), "summary": summary}))
                 })
             }
@@ -523,6 +526,7 @@ impl Server {
     fn download_start(&mut self, p: &Params) -> RpcResult {
         let ia = parse_ia(p.str("ia")?)?;
         let partial = p.opt_bool("partial")?.unwrap_or(false);
+        let force = p.opt_bool("force")?.unwrap_or(false);
         let interface = self.interface(p)?;
         let snapshot = knx_store::read(&self.dir)?;
         let prepared = download::prepare(&self.dir, &snapshot.project, ia, None, partial)?;
@@ -536,10 +540,12 @@ impl Server {
             ));
         }
         prepared.device.mask()?;
+        let check = download::SerialCheck { expected: knx_ops::state::expected_serial(&self.dir, &snapshot.project, ia)?, force };
         let total = prepared.steps();
+        let dir = self.dir.clone();
         self.start_job(total, move |cancel, report| {
             let mut t = bus::open(interface.as_deref())?;
-            download::send(&mut *t, &prepared, &mut |n, text| report.step(n, text), cancel)?;
+            download::send_and_record(&dir, &mut *t, &prepared, &check, &mut |n, text| report.step(n, text), cancel)?;
             Ok(json!({"ia": ia.to_string()}))
         })
     }
@@ -560,6 +566,9 @@ impl Server {
                 None,
                 &mut |l| report.log(l),
             )?;
+            if read.matches() {
+                knx_ops::state::record_read_back_now(&dir, ia)?;
+            }
             let result = json!({
                 "ia": ia.to_string(),
                 "matches": read.matches(),
@@ -572,6 +581,35 @@ impl Server {
         })
     }
 
+    /// What every device needs (`knxcfg status`).
+    fn state_get(&self) -> RpcResult {
+        let project = knx_store::read(&self.dir)?.project;
+        let devices: Vec<Value> = knx_ops::state::project_status(&self.dir, &project)?
+            .iter()
+            .map(|d| {
+                let mut v = json!({"ia": d.ia.to_string(), "name": d.name});
+                match &d.status {
+                    Ok(s) => {
+                        v["download"] = json!(match s.download {
+                            knx_ops::state::Needed::Nothing => "none",
+                            knx_ops::state::Needed::Partial => "partial",
+                            knx_ops::state::Needed::Full => "full",
+                        });
+                        v["reasons"] = json!(s.reasons);
+                        v["address"] = json!(s.address);
+                        v["up_to_date"] = json!(s.up_to_date());
+                    }
+                    Err(e) => v["error"] = json!(e),
+                }
+                if let Some(s) = &d.state {
+                    v["state"] = serde_json::to_value(s).unwrap_or(Value::Null);
+                }
+                v
+            })
+            .collect();
+        Ok(json!({"devices": devices}))
+    }
+
     fn readback_save(&self, p: &Params) -> RpcResult {
         let id = p.u64("job")?;
         let device = self
@@ -582,7 +620,9 @@ impl Server {
             .cloned()
             .ok_or_else(|| RpcError::new("failed", format!("job {id} read no device")))?;
         let store = self.store(p, &knx_store::device_file(device.ia))?;
+        let ia = device.ia;
         project::replace_device(&store, device)?;
+        knx_ops::state::record_read_back_now(&self.dir, ia)?;
         self.readbacks.lock().unwrap().remove(&id);
         self.changed(json!({}), vec![])
     }

@@ -109,6 +109,8 @@ project/
 ├─ unassigned.yaml          # devices without an IA (power supplies, not yet addressed)
 ├─ devices/
 │   └─ 1.1.1.yaml           # device instance: hardware ref, parameters, GO links
+├─ state/
+│   └─ 1.1.1.yaml           # what is loaded in the device (download-tracking.md)
 └─ vendor/
     └─ my-manufacturer.knxprod   # vendored product data (optional, git-lfs)
 ```

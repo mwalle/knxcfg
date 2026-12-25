@@ -83,11 +83,34 @@ const state = {
 async function reload() {
   try {
     state.project = await call("project.get");
+    await loadStatus();
     if (state.route.view === "devices" && state.route.id) await loadDevice(state.route.id, true);
     render();
   } catch (e) {
     showError(e);
   }
+}
+
+// What each device needs (state.get): ia -> entry.
+async function loadStatus() {
+  try {
+    const r = await call("state.get");
+    state.status = new Map(r.devices.map((d) => [d.ia, d]));
+  } catch (e) {
+    state.status = new Map();
+  }
+}
+
+// A badge for a device that needs a download or its address.
+function statusBadge(ia) {
+  const s = state.status && state.status.get(ia);
+  if (!s || s.up_to_date) return null;
+  if (s.error) return h("span.due.bad", { title: s.error }, "!");
+  const what = [];
+  if (s.download !== "none") what.push(s.download + " download: " + s.reasons.join(", "));
+  if (!s.address && s.state) what.push("address (prog-ia)");
+  const last = s.state ? "\nlast: " + s.state.source + " " + s.state.at : "";
+  return h("span.due", { title: what.join("; ") + last }, s.download === "partial" ? "P" : s.download === "full" ? "D" : "A");
 }
 
 async function loadDevice(ia, quiet) {
@@ -381,7 +404,7 @@ function renderRows() {
           "aria-current": state.route.id === d.ia ? "true" : null,
         },
           h("span.addr", d.ia),
-          h("span.name", d.name),
+          h("span.name", d.name, statusBadge(d.ia)),
           h("span.sub", d.description || ""),
           h("span.count" + (d.links ? "" : ".zero"), String(d.links))));
       }
@@ -682,10 +705,10 @@ function setJob(job) {
   renderDetail();
 }
 
-async function startDownload(ia) {
+async function startDownload(ia, force) {
   let started;
   try {
-    started = await call("download.start", jobParams({ ia }));
+    started = await call("download.start", jobParams(force ? { ia, force: true } : { ia }));
   } catch (e) {
     return showError(e);
   }
@@ -698,6 +721,7 @@ async function startDownload(ia) {
   const close = h("button.btn", { hidden: true, on: { click: closeSheet } }, "Close");
   const cancel = h("button.btn.danger", { on: { click: () => call("job.cancel", { job: started.job }).catch(showError) } }, "Cancel");
   const toggle = h("button.btn", { on: { click: () => { log.hidden = !log.hidden; steps.hidden = !log.hidden; } } }, "Show log");
+  const anyway = h("button.btn.danger", { hidden: true, on: { click: () => { closeSheet(); startDownload(ia, true); } } }, "Download anyway");
   const title = h("h2", "Downloading to " + ia);
   const sub = h("p.note", deviceName(ia) + " · keep the device on the bus until this is done.");
   let lastStep = 0;
@@ -733,6 +757,10 @@ async function startDownload(ia) {
         if (current) current.className = "bad";
         title.textContent = ev.error.code === "cancelled" ? "Download cancelled" : "Download failed";
         sub.textContent = ev.error.message;
+        // Another device at the address: offer to load it anyway.
+        if (/serial number .* the project has/.test(ev.error.message)) {
+          anyway.hidden = false;
+        }
         finish();
       }
     },
@@ -741,12 +769,13 @@ async function startDownload(ia) {
     cancel.hidden = true;
     close.hidden = false;
     setJob(null);
+    loadStatus().then(render);
   }
   setJob(job);
   openSheet([title, sub,
     h("div.progress", bar), h("div.progress-text", count, pct),
     steps, log,
-    h("div.actions", cancel, toggle, close)]);
+    h("div.actions", cancel, toggle, anyway, close)]);
 }
 
 async function startReadback(ia) {
@@ -767,6 +796,7 @@ async function startReadback(ia) {
       if (ev.event === "log" || ev.event === "progress") log.append(ev.text + "\n");
       if (ev.event === "done") {
         setJob(null);
+        loadStatus().then(render);
         const r = ev.result;
         for (const w of r.warnings) toast(w, "warn");
         if (r.matches) {

@@ -174,7 +174,15 @@ pub fn assign_address(store: &Store, key: &str, new: &str) -> Result<IndividualA
         line_mut(project, new).devices.push(d);
         project.rekey_locations(&key, Some(&DeviceKey::Ia(new)));
         Ok(new)
-    })
+    })?;
+    // The device keeps what is loaded; its tables do not hold its own
+    // address. Only the address is due (`prog-ia`).
+    if let DeviceKey::Ia(old) = key {
+        if old != new {
+            knx_store::state::rename(&store.dir, old, new, |s| s.address = false)?;
+        }
+    }
+    Ok(new)
 }
 
 fn parse_key(s: &str) -> Result<DeviceKey> {
@@ -211,7 +219,11 @@ pub fn remove_device(store: &Store, key: &str) -> Result<DeviceKey> {
         }
         project.rekey_locations(&key, None);
         Ok(key.clone())
-    })
+    })?;
+    if let DeviceKey::Ia(ia) = key {
+        knx_store::state::remove(&store.dir, ia)?;
+    }
+    Ok(key)
 }
 
 /// The editable texts of a device; `None` leaves a field as it is, an

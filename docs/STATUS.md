@@ -44,6 +44,8 @@ D14 product store: project `vendor/` (default) + global
   `ranges.yaml`/`locations.yaml`/`unassigned.yaml` when the project has group
   ranges, spaces or devices without an address (`DeviceKey`: a location lists
   `1.1.5` or `DI-46`; see `docs/knxproj-format.md`).
+  `state/<ia>.yaml` (`knx_store::state`): what is loaded in each device,
+  outside the snapshot revisions (`docs/download-tracking.md`).
 - `knx-prod` — knxprod parser and download builder:
   - `eval` — **the** parameter evaluator used by form, memory and tables:
     all matching `when`s, comparison tests, `ParameterRef/@Value` defaults,
@@ -130,10 +132,12 @@ knxcfg device-set <ia> <param> <value>         # validated; P-3 or MD-2_M-2/MD-2
 knxcfg object-set <ia> <object> <setting> <value>  # flag on/off/default, priority low/high/alert/default
 knxcfg edit <ia> [--knxprod <file>]            # TUI: Tab=pages, Enter=edit, s=save, q=quit
 knxcfg probe <h2p> | form <h2p> | memory <h2p> | tables <h2p>   [--knxprod <file>]
-knxcfg import <file.knxproj> [--force]         # into this project; unpacks missing product data to vendor/
+knxcfg import <file.knxproj> [--force] [--no-ets-flags]  # into this project; unpacks missing product data to vendor/; state/ from ETS's flags
 knxcfg export <file.knxproj> [--signing-key K | --signing-dll D]  # for ETS; key K (or ~/.config/knxcfg/ets-signing-key.pem) or ETS's Knx.Ets.XmlSigning.dll (Windows)
 knxcfg download <ia> [--knxprod F] [--partial] [--frames]   # dry run: image, tables, plan
-knxcfg download <ia> --send [-i ...]           # load it into the device (checks every answer)
+knxcfg download <ia> --send [--force] [-i ...] # load it (checks every answer and the serial number), record it in state/
+knxcfg download --changed [--send] [--force]   # the devices status lists, partial where it can
+knxcfg status                                  # what each device needs (state/ vs. the project); exit 1 if any
 knxcfg interfaces                              # hidraw devices, KNX USB interfaces marked
 knxcfg device-info <ia> [-i /dev/hidrawN|IP]   # mask version (DD0) over the bus
 knxcfg read <ia> [--save] [-i ...]             # read the configuration back from the device, compare/store

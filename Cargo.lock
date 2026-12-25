@@ -563,6 +563,7 @@ dependencies = [
  "knx-transport",
  "serde",
  "serde_yaml",
+ "sha1",
 ]
 
 [[package]]

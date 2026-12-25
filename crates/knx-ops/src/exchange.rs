@@ -23,6 +23,8 @@ pub struct Imported {
     pub differing: usize,
     /// Devices without a download image (see the warnings).
     pub unbuilt: usize,
+    /// Devices whose state ETS's flags gave (`state/`).
+    pub loaded_from_ets: usize,
     pub warnings: Vec<String>,
 }
 
@@ -43,7 +45,17 @@ fn catalog_name(kp: &knx_prod::KnxProd, h2p: &str, product: &str) -> String {
 /// `force` when it is not empty). Product data the store does not have is
 /// unpacked from the file into `vendor/`; `unpacked` gets each file
 /// written.
-pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(&Path)) -> Result<Imported> {
+///
+/// With `ets_flags`, `state/` becomes what ETS says it loaded into the
+/// devices; without, the states of devices that are still there, with the
+/// same serial number if the project has one, are kept.
+pub fn import(
+    store: &Store,
+    file: &Path,
+    force: bool,
+    ets_flags: bool,
+    unpacked: &mut dyn FnMut(&Path),
+) -> Result<Imported> {
     let dir = &store.dir;
     let not_empty = || anyhow::anyhow!("{} is not empty; use --force to replace its contents with the import", dir.display());
     if !force && !is_empty(&store.read()?.project) {
@@ -128,6 +140,29 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
     })?;
 
     let p = &imported.project;
+    let mut loaded_from_ets = 0;
+    if ets_flags {
+        let mut states = Vec::new();
+        for e in &imported.loaded {
+            let Ok(prepared) = crate::download::prepare(dir, p, e.ia, None, false) else { continue };
+            if let Some(s) = crate::state::from_ets(e, &crate::state::fingerprint(&prepared)) {
+                states.push(s);
+            }
+        }
+        loaded_from_ets = states.len();
+        knx_store::state::replace_all(dir, &states)?;
+    } else {
+        let old = knx_store::state::read_all(dir)?;
+        knx_store::state::retain(dir, |ia| {
+            let Some(d) = p.device_ref(ia) else { return false };
+            let recorded = old.get(&ia).and_then(|s| s.serial_number.as_deref());
+            match (recorded, d.serial_number.as_deref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => true,
+            }
+        })?;
+    }
+
     Ok(Imported {
         name: p.meta.name.clone(),
         devices: p.devices.len(),
@@ -144,6 +179,7 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
             .filter(|c| !c.visibility_mismatches.is_empty() || !c.argument_mismatches.is_empty())
             .count(),
         unbuilt: imported.checks.iter().filter(|c| c.image_error.is_some()).count(),
+        loaded_from_ets,
         warnings: imported.warnings.clone(),
     })
 }

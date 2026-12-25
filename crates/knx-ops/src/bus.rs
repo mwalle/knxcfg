@@ -246,7 +246,7 @@ pub fn parse_ia(s: &str) -> Result<IndividualAddress> {
     s.parse().with_context(|| format!("invalid IA {s}"))
 }
 
-fn format_ia(a: u16) -> String {
+pub fn format_ia(a: u16) -> String {
     format!("{}.{}.{}", a >> 12, (a >> 8) & 0x0F, a & 0xFF)
 }
 

@@ -71,7 +71,13 @@ pub fn cmd_go_read(interface: Option<&Path>, ia: &str, object: u16) -> Result<()
 /// `knxcfg prog-ia <ia> [--serial <sn>]`: assign an Individual Address to
 /// the device in programming mode (`NM_IndividualAddress_Write`) or to the
 /// device with a KNX Serial Number (`NM_IndividualAddress_SerialNumber_Write`).
-pub fn cmd_prog_ia(interface: Option<&Path>, ia: &str, serial: Option<&str>, wait: Duration) -> Result<()> {
+pub fn cmd_prog_ia(
+    project: Option<&Path>,
+    interface: Option<&Path>,
+    ia: &str,
+    serial: Option<&str>,
+    wait: Duration,
+) -> Result<()> {
     let ia = parse_ia(ia)?;
     if let Some(why) = ia.reserved_reason() {
         anyhow::bail!("{ia}: {why}");
@@ -82,5 +88,10 @@ pub fn cmd_prog_ia(interface: Option<&Path>, ia: &str, serial: Option<&str>, wai
     let mut t = open(interface)?;
     let summary = bus::prog_ia(&mut *t, ia, serial, wait, &mut |m| eprintln!("{m}"))?;
     println!("{summary}");
+    if let Some(dir) = project {
+        if knx_ops::state::record_prog_ia(dir, ia, serial)? {
+            println!("recorded in {}", knx_store::state::state_file(ia));
+        }
+    }
     Ok(())
 }

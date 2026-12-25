@@ -14,7 +14,7 @@
 //! (couplers) need its index. [`execute`] runs a plan over a live connection
 //! and checks the device's answers.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use knx_prod::device_image::filter_table_writes;
 use knx_prod::{DownloadStep, Object};
 use knx_transport::apdu::{self, apci};
@@ -225,6 +225,67 @@ pub fn execute(
     report: &mut dyn FnMut(usize, &str),
     cancel: &AtomicBool,
 ) -> Result<()> {
+    execute_checked(t, plan, dst, mask, &SerialCheck::default(), report, cancel).map(|_| ()).map_err(|e| e.error)
+}
+
+/// Which device a download may go to: the serial number it must have
+/// (`<manufacturer>:<serial>`, as the project records it), and whether to
+/// load another one anyway.
+#[derive(Debug, Clone, Default)]
+pub struct SerialCheck {
+    pub expected: Option<String>,
+    pub force: bool,
+}
+
+/// A download that failed, and whether anything was loaded before.
+#[derive(Debug)]
+pub struct Failed {
+    pub error: anyhow::Error,
+    /// Steps past connecting ran: the device is not as it was.
+    pub touched: bool,
+    /// The serial number the device gave, if it did.
+    pub serial: Option<String>,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+/// [`execute`], reading the device's serial number after connecting: when
+/// it is not the expected one, nothing is loaded unless `check.force`.
+/// Returns the serial number the device gave.
+pub fn execute_checked(
+    t: &mut dyn Transport,
+    plan: &[DownloadStep],
+    dst: u16,
+    mask: u16,
+    check: &SerialCheck,
+    report: &mut dyn FnMut(usize, &str),
+    cancel: &AtomicBool,
+) -> std::result::Result<Option<String>, Failed> {
+    let mut serial = None;
+    let mut touched = false;
+    let result = execute_inner(t, plan, dst, mask, check, report, cancel, &mut serial, &mut touched);
+    match result {
+        Ok(()) => Ok(serial),
+        Err(error) => Err(Failed { error, touched, serial }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_inner(
+    t: &mut dyn Transport,
+    plan: &[DownloadStep],
+    dst: u16,
+    mask: u16,
+    check: &SerialCheck,
+    report: &mut dyn FnMut(usize, &str),
+    cancel: &AtomicBool,
+    serial: &mut Option<String>,
+    touched: &mut bool,
+) -> Result<()> {
     let mut log = |line: &str| {
         let (n, text) = split_step(line);
         report(n, text)
@@ -239,9 +300,30 @@ pub fn execute(
         bail!("the device has mask {found:04X}h, the application needs {mask:04X}h; nothing was loaded");
     }
     log(&format!("  1 connected, mask {found:04X}h"));
+    // PID_SERIAL_NUMBER of the device object.
+    if let Ok(Some(sn)) = mgmt::property_value_read(&mut c, 0, 11, 1, 1) {
+        if let Ok(sn) = <[u8; 6]>::try_from(sn.as_slice()) {
+            *serial = Some(mgmt::serial_string(&sn));
+        }
+    }
+    if let (Some(expected), Some(found)) = (&check.expected, &*serial) {
+        let same = crate::bus::parse_serial(expected).is_ok_and(|e| mgmt::serial_string(&e) == *found);
+        if !same {
+            if !check.force {
+                let _ = c.close();
+                bail!(
+                    "the device at {} has serial number {found}, the project has {expected}: another device? \
+                     Nothing was loaded; --force loads it anyway",
+                    crate::bus::format_ia(dst)
+                );
+            }
+            log(&format!("  1 warning: serial number {found}, the project has {expected}; loading anyway (--force)"));
+        }
+    }
     let mut loaded = HashMap::new();
     for (i, step) in rest.iter().enumerate() {
         let n = i + 2;
+        *touched = true;
         if cancel.load(Ordering::Relaxed) {
             let _ = c.close();
             return Err(Cancelled { step: n }.into());
@@ -518,6 +600,10 @@ pub struct Prepared {
     pub image: knx_prod::device_image::DeviceImage,
     pub plan: Vec<DownloadStep>,
     pub kind: knx_prod::DownloadKind,
+    /// The complete download, and the partial one if the application has
+    /// one, whichever `plan` is: what `crate::state` takes its digests of.
+    pub full_plan: Vec<DownloadStep>,
+    pub partial_plan: Option<Vec<DownloadStep>>,
     /// Where decoding the image does not give the configuration back
     /// (encoder and decoder disagree); a download with any is not sent.
     pub inconsistencies: Vec<String>,
@@ -558,7 +644,15 @@ pub fn prepare(
     };
     let kind = if partial { knx_prod::DownloadKind::Partial } else { knx_prod::DownloadKind::Full };
     let master = if ap.load_procedure_style == "MergedProcedure" { Some(device.knxprod.master_data()?) } else { None };
-    let plan = knx_prod::download_plan(&ev, &image, master.as_ref(), kind)?;
+    let full_plan = knx_prod::download_plan(&ev, &image, master.as_ref(), knx_prod::DownloadKind::Full)?;
+    let partial_plan = knx_prod::download_plan(&ev, &image, master.as_ref(), knx_prod::DownloadKind::Partial).ok();
+    let plan = match kind {
+        knx_prod::DownloadKind::Full => full_plan.clone(),
+        knx_prod::DownloadKind::Partial => match &partial_plan {
+            Some(p) => p.clone(),
+            None => knx_prod::download_plan(&ev, &image, master.as_ref(), kind)?,
+        },
+    };
 
     // Decode the image again and compare with the evaluated configuration.
     // This checks that encoder and decoder agree on placements and widths;
@@ -581,22 +675,48 @@ pub fn prepare(
         inconsistencies.push(format!("links differ: {expected_links:?} != {decoded_links:?}"));
     }
     drop(ev);
-    Ok(Prepared { device, image, plan, kind, inconsistencies })
+    Ok(Prepared { device, image, plan, kind, full_plan, partial_plan, inconsistencies })
 }
 
 /// Send a prepared download over `t`. Refused when the image does not
-/// decode to the configuration.
+/// decode to the configuration, or the device is not the one `check`
+/// expects. Returns the device's serial number.
 pub fn send(
     t: &mut dyn Transport,
     prepared: &Prepared,
+    check: &SerialCheck,
+    report: &mut dyn FnMut(usize, &str),
+    cancel: &AtomicBool,
+) -> std::result::Result<Option<String>, Failed> {
+    let fail = |error: anyhow::Error| Failed { error, touched: false, serial: None };
+    if !prepared.inconsistencies.is_empty() {
+        return Err(fail(anyhow!("not sent: the image does not decode to the configuration")));
+    }
+    let mask = prepared.device.mask().map_err(fail)?;
+    execute_checked(t, &prepared.plan, prepared.device.device_ref.ia.to_u16(), mask, check, report, cancel)
+}
+
+/// [`send`], recording in `state/` what the device holds afterwards: the
+/// download, or that it stopped part way.
+pub fn send_and_record(
+    dir: &std::path::Path,
+    t: &mut dyn Transport,
+    prepared: &Prepared,
+    check: &SerialCheck,
     report: &mut dyn FnMut(usize, &str),
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if !prepared.inconsistencies.is_empty() {
-        bail!("not sent: the image does not decode to the configuration");
+    let ia = prepared.device.device_ref.ia;
+    match send(t, prepared, check, report, cancel) {
+        Ok(serial) => crate::state::record_download(dir, prepared, serial),
+        Err(f) => {
+            if f.touched {
+                crate::state::record_incomplete(dir, ia, f.serial.clone())
+                    .with_context(|| format!("recording the incomplete download of {ia}"))?;
+            }
+            Err(f.error)
+        }
     }
-    let mask = prepared.device.mask()?;
-    execute(t, &prepared.plan, prepared.device.device_ref.ia.to_u16(), mask, report, cancel)
 }
 
 /// A one-line description of a plan step.
@@ -800,6 +920,20 @@ mod live_tests {
 
     /// Run `plan` against `dev`; the result and the device afterwards.
     fn run(dev: Device, plan: &[DownloadStep]) -> (Result<()>, Device) {
+        let (r, dev) = run_checked(dev, plan, &SerialCheck::default());
+        (r.map(|_| ()).map_err(|f| f.error), dev)
+    }
+
+    fn run_checked(
+        dev: Device,
+        plan: &[DownloadStep],
+        check: &SerialCheck,
+    ) -> (std::result::Result<Option<String>, Failed>, Device) {
+        with_sim(dev, |ip, dst, mask| execute_checked(ip, plan, dst, mask, check, &mut |_, _| {}, &AtomicBool::new(false)))
+    }
+
+    /// Run `f` with a transport to a simulated `dev`, its address and mask.
+    fn with_sim<R>(dev: Device, f: impl FnOnce(&mut dyn Transport, u16, u16) -> R) -> (R, Device) {
         let desc = Description { individual_address: 0x11FA, serial: [0; 6], mac: [0; 6], name: "t".into() };
         let mut server = Server::new("127.0.0.1:0".parse().unwrap(), desc, 0x11FB, Bus::new(vec![dev], Log::to_file(None))).unwrap();
         let addr = server.local_addr();
@@ -812,7 +946,7 @@ mod live_tests {
         });
         let result = {
             let mut ip = IpTransport::connect(addr).unwrap();
-            execute(&mut ip, plan, dst, mask, &mut |_, _| {}, &AtomicBool::new(false))
+            f(&mut ip, dst, mask)
         };
         tx.send(Input::Command("quit".into())).unwrap();
         let mut server = t.join().unwrap();
@@ -971,6 +1105,99 @@ mod live_tests {
             overrides: &[ObjectOverride { asap: 8, priority: Some(0b01), ..Default::default() }],
             reference: "knxcfg-project-ets-dump.txt",
         });
+    }
+
+    /// Another device at the address (other serial number) gets nothing
+    /// unless forced; the device's serial number comes back.
+    #[test]
+    fn serial_number_check() {
+        let Some(path) = knxprod() else { return };
+        let device = || {
+            let mut dev = knx_sim::profile::device(&path, H2P, 0x1101).unwrap();
+            dev.set_property(0, 11, &[0x00, 0x83, 0x12, 0x34, 0x56, 0x78]);
+            dev
+        };
+        let check = |expected: &str, force| SerialCheck { expected: Some(expected.into()), force };
+        let (r, _) = run_checked(device(), &plan(&path), &check("0083:12345678", false));
+        assert_eq!(r.unwrap().as_deref(), Some("0083:12345678"));
+
+        let (r, dev) = run_checked(device(), &plan(&path), &check("0083:99999999", false));
+        let f = r.unwrap_err();
+        assert!(!f.touched && f.to_string().contains("serial number 0083:12345678"), "{f}");
+        assert!(!dev.dump().contains("memory written\n  "), "{}", dev.dump());
+
+        let (r, dev) = run_checked(device(), &plan(&path), &check("0083:99999999", true));
+        assert_eq!(r.unwrap().as_deref(), Some("0083:12345678"));
+        assert_eq!(dev.objects[3].lsm.as_ref().unwrap().state, load_state::LOADED);
+    }
+
+    /// A download into a project's device is recorded in state/; a changed
+    /// parameter makes it due again; another device at the address is
+    /// refused and leaves the record alone.
+    #[test]
+    fn downloads_are_recorded() {
+        use crate::state::{self, Needed};
+        let Some(path) = knxprod() else { return };
+        let dir = std::env::temp_dir().join(format!("knx-ops-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        knx_store::init(&dir, &knx_core::Project::default()).unwrap();
+        let store = crate::project::Store::new(&dir);
+        crate::project::add_device(&store, &path, H2P, "1.1.1", None).unwrap();
+        let ia: knx_core::IndividualAddress = "1.1.1".parse().unwrap();
+        let status = || {
+            let p = knx_store::read(&dir).unwrap().project;
+            state::project_status(&dir, &p).unwrap().remove(0).status.unwrap()
+        };
+        assert_eq!(status().reasons, ["never downloaded"]);
+
+        let device = || {
+            let mut dev = knx_sim::profile::device(&path, H2P, 0x1101).unwrap();
+            dev.set_property(0, 11, &[0x00, 0x83, 0x12, 0x34, 0x56, 0x78]);
+            dev
+        };
+        let load = |partial, force| {
+            let p = knx_store::read(&dir).unwrap().project;
+            let prepared = prepare(&dir, &p, ia, None, partial).unwrap();
+            let check = SerialCheck { expected: state::expected_serial(&dir, &p, ia).unwrap(), force };
+            with_sim(device(), |t, _, _| send_and_record(&dir, t, &prepared, &check, &mut |_, _| {}, &AtomicBool::new(false))).0
+        };
+        load(false, false).unwrap();
+        let s = knx_store::state::read(&dir, ia).unwrap().unwrap();
+        assert_eq!((s.source.as_str(), s.serial_number.as_deref(), s.address), ("download", Some("0083:12345678"), true));
+        assert!(status().up_to_date(), "{:?}", status());
+
+        crate::project::set_parameters(&store, "1.1.1", &[("P-7".into(), "50".into())], None).unwrap();
+        let s = status();
+        assert_eq!(s.reasons, ["parameters"]);
+        let partial = s.download == Needed::Partial;
+        load(partial, false).unwrap();
+        assert!(status().up_to_date(), "{:?}", status());
+
+        // Another device at 1.1.1.
+        knx_store::state::update(&dir, ia, |s| {
+            let mut s = s.unwrap();
+            s.serial_number = Some("0083:99999999".into());
+            Ok(Some(s))
+        })
+        .unwrap();
+        crate::project::set_parameters(&store, "1.1.1", &[("P-7".into(), "60".into())], None).unwrap();
+        let err = format!("{:#}", load(false, false).unwrap_err());
+        assert!(err.contains("--force"), "{err}");
+        let s = knx_store::state::read(&dir, ia).unwrap().unwrap();
+        assert!(!s.incomplete && s.serial_number.as_deref() == Some("0083:99999999"));
+        load(false, true).unwrap();
+        assert!(status().up_to_date());
+        assert_eq!(knx_store::state::read(&dir, ia).unwrap().unwrap().serial_number.as_deref(), Some("0083:12345678"));
+
+        // A new address keeps what is loaded; only the address is due.
+        crate::project::assign_address(&store, "1.1.1", "1.1.9").unwrap();
+        let p = knx_store::read(&dir).unwrap().project;
+        let d = state::project_status(&dir, &p).unwrap().remove(0);
+        let s = d.status.unwrap();
+        assert_eq!((d.ia.to_string().as_str(), s.download, s.address), ("1.1.9", Needed::Nothing, false));
+        crate::project::remove_device(&store, "1.1.9").unwrap();
+        assert!(knx_store::state::read_all(&dir).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

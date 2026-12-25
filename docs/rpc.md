@@ -172,6 +172,14 @@ Each returns `{"rev": ..., "warnings": [...]}` plus what is listed.
 | `object.set` | `ia`, `object`, `setting`, `value` (as `knxcfg object-set`) | `stored` |
 | `object.texts` | `ia`, `object`, `text?`, `function_text?`, `dpt?` | |
 
+### `state.get`
+
+What each device with an application needs (`knxcfg status`,
+`docs/download-tracking.md`): `{"devices": [{"ia", "name", "download":
+"none"|"partial"|"full", "reasons": [...], "address", "up_to_date", "state"?:
+<state/<ia>.yaml>}]}`, or `"error"` instead of `download` when no download can
+be built. `state/` changes are no edits: they do not change `rev`.
+
 ### `catalog.list`
 
 → `{"products": [{"h2p": "...", "name": "...", "order_number": "...", "manufacturer": "M-0083", "knxprod": "vendor/x.knxprod", "store": "vendor"}]}`
@@ -183,7 +191,7 @@ store.
 
 | method | params | `done` result |
 |---|---|---|
-| `download.start` | `ia`, `partial?`, `interface?` | `{"ia"}` |
+| `download.start` | `ia`, `partial?`, `force?` (another serial number), `interface?` | `{"ia"}`; records `state/<ia>.yaml` |
 | `readback.start` | `ia`, `interface?` | `{"ia", "matches", "diff": ["- ...", "+ ..."], "warnings", "without_memory"}` |
 | `device_info.start` | `ia`, `interface?` | `{"ia", "mask": "07B0"}` |
 | `go_read.start` | `ia`, `object`, `interface?` | `{"ia", "object", "value", "status", "config"}` |

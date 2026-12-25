@@ -1,15 +1,17 @@
-# Download tracking (proposal)
+# Download tracking
 
-Status: proposal, not implemented. Open questions at the end.
+What is loaded in each device is kept in `state/<ia>.yaml`, next to the
+configuration and committed with it. `knxcfg status` compares it with what
+the project would load now.
 
 ## The problem
 
-knxcfg does not know what is loaded in a device. `knxcfg download --send`
-writes nothing back, the import drops ETS's download state on purpose
-(`docs/knxproj-format.md`, "Not imported"), and `knxcfg read <ia>` tells the
-truth for one device, with the bus attached, and keeps no record.
+Before, knxcfg did not know what is loaded in a device. `knxcfg download --send`
+wrote nothing back, the import dropped ETS's download state on purpose
+(`docs/knxproj-format.md`, "Not imported"), and `knxcfg read <ia>` told the
+truth for one device, with the bus attached, and kept no record.
 
-So nothing answers "which devices need a download?" after a few edits, a
+So nothing answered "which devices need a download?" after a few edits, a
 knxprod update or a `git pull` from another host. The Haus project shows the
 cost: the ETS check-in of 2026-11-06 started from an old copy, undid the
 "Dachfenster, Galeriefenster fix" of 2026-10-19 and with it ETS's record that
@@ -30,143 +32,104 @@ Per `DeviceInstance` in `0.xml`:
 
 The flags live in the project file, so they roll back with it, as above.
 
-## Proposal
-
-### 1. Record what a download wrote
-
-After a download that ran to its end (`download --send`, the rpc's
-`download.start` job), write `loaded/<ia>.yaml`:
+## `state/<ia>.yaml`
 
 ```yaml
-ia: 1.2.37
-at: 2026-12-25T14:02:11Z
-by: knxcfg 0.1.0
-commit: 218b2b1        # HEAD of the project repository, if it is one
-dirty: false           # uncommitted changes to the files this device uses
-kind: full             # or partial
+ia: 1.1.100
+source: download          # download, partial-download, read-back, ets, prog-ia
+at: 2026-12-25T14:02:11Z  # UTC
+by: knxcfg 0.1.0          # or ETS
+commit: c34286f           # the project's git commit, if it is a repository
+dirty: true               # it had uncommitted changes (outside state/)
+address: true             # the device has its individual address
+serial_number: 0083:12345678
 application: M-0083_A-0023-39-4FE7
-serial_number: 2400:32300371   # read from the device, when it gives it
-parts:
-  application: 3f9a1c0e5b7d2a41
-  parameters: 8c21d4e09f3b6a17
-  tables: 51e0b9a2c7d4f381
+image: 45f1233186558b58   # digest of the complete download
+parameters: 3c0e5a9d1b2f7781  # digest of the partial download, if the application has one
+tables: 9d221d77b4ead165  # digest of address, association and group object tables, filter table
 ```
 
-The parts are digests (the first 16 hex digits of SHA-1, as for the store's
-file revisions) of the octets the download writes, taken from the
-`DeviceImage` that `download::prepare` builds:
+The digests are the first 16 hex digits of a SHA-1 over what a download
+writes (its plan, every octet and property), not over the YAML files. A
+knxprod update, an encoder change in knxcfg, or other devices' links
+changing a coupler's filter table all show. The plans do not hold the
+device's own address (the group address table writes `00 00` for it), so a
+new address alone changes no digest.
 
-| part | octets | ETS flag |
-|---|---|---|
-| `application` | application id, and the code segments without the parameter and table ranges | `ApplicationProgramLoaded` |
-| `parameters` | the parameter memory and the parameter properties | `ParametersLoaded` |
-| `tables` | address, association and group object tables; a coupler's filter table | `CommunicationPartLoaded` |
+Who writes it:
 
-A partial download updates `parameters` only. A cancelled or failed download
-writes `incomplete: true` and keeps no digests, so the device counts as
-never downloaded. `prog-ia` records the address part (`address: true`, with the
-serial number it was given by); that is ETS's `IndividualAddressLoaded`.
+| Command | What it records |
+|---|---|
+| `download --send`, rpc `download.start` | after the last step: all digests (`download`); a partial download only `parameters`, and `image` if application and tables are the project's (`partial-download`) |
+| a download that stops after it loaded something | `incomplete: true`, no digests: the device needs a full download |
+| `read <ia>` that matches the project, or `read --save`, rpc `readback.*` | all digests (`read-back`) |
+| `prog-ia <ia>` | `address: true`, with `--serial` also the serial number; a different serial number than recorded starts the record anew |
+| `assign <old> <new>` | moves the file to `<new>`, `address: false` |
+| `rm <ia>` | removes it |
+| `import` | from ETS's flags, see below |
 
-Digests of the octets, not of the YAML, because the octets are what the device
-holds: a new knxprod version, an encoder fix, or another device's links
-changing a coupler's filter table all change what has to be loaded, and the
-digests see that. A digest of `devices/<ia>.yaml` would not.
+Devices without an application program (power supplies) have no state.
 
-### 2. `knxcfg status`
+## `knxcfg status`
 
-Builds every device's image (the import builds them all too: about 20 s for
-the 67 devices of Haus, release build) and compares it with `loaded/`:
+Builds every device's download (2.6 s for the 67 devices of Haus) and
+compares the digests:
 
 ```
-$ knxcfg status
-1.1.100  parameters, tables      downloaded 2026-11-25 (c34286f)
-1.2.37   never downloaded by knxcfg
-1.0.0    tables (coupler filter)  downloaded 2026-11-29 (765a3e6)
-64 device(s) up to date
+1.1.13    full download (application not loaded)  [ets 2026-06-04T20:01:53Z, ETS]
+1.2.37    full download (never downloaded)
+1.2.100   partial download (parameters)  [download 2026-12-25T14:02:11Z (c34286f), knxcfg 0.1.0]
+51 of 67 device(s) up to date
 ```
 
-- Exit status 1 when anything needs a download, for scripts.
-- `knxcfg download --changed [--send]` loads what `status` lists: partial
-  when only `parameters` differ and the application supports a partial
-  download, full otherwise.
-- The rpc's `project.get` gets `loaded: "ok" | "parameters" | "full" |
-  "never"` per device. The web UI shows it as a badge and preselects partial
-  or full in its download sheet.
+Exit status 1 when any device is due. A partial download is offered when
+only the parameters differ and the application has one; tables, application
+or an unknown state need a full one. An image that differs while tables and
+parameters do not means the knxprod or knxcfg's encoding changed: shown as
+`application`, a full download.
 
-### 3. Where `loaded/` lives
+`knxcfg download --changed` lists those devices (dry run);
+`download --changed --send` loads them, partial where it can, and goes on
+after a device fails. rpc `state.get` gives the same per device; the web UI
+shows a badge in the device list (D full, P partial, A address only, ! no
+download can be built).
 
-In the project directory, committed, one file per device:
+## Another device at the address
 
-- the installation is one physical thing; a second clone (another host) must
-  see what the first one loaded, and git carries that;
-- per device, so two hosts downloading different devices merge cleanly;
-- its own directory, so `git log -- devices/ groups.yaml` stays the
-  configuration history, and `git log -- loaded/` is the download history;
-- `knxcfg` does not commit; like every other change, the user does.
+After connecting, a download reads the device's serial number
+(`PID_SERIAL_NUMBER`). When it is not the one recorded in `state/`, or else
+in the project (`DeviceRef::serial_number`), it warns and loads nothing.
+`--force` (rpc `force: true`, the web UI's "Download anyway") loads it and
+records the new serial number.
 
-A rollback like ETS's 2026-11-06 one cannot happen silently: an old copy
-either fast-forwards or merges, and a conflict in `loaded/1.2.37.yaml` says
-that two places loaded the device.
+## From ETS
 
-### 4. Starting state
+`import` takes the state from ETS's flags by default and replaces `state/`
+with it. A flag ETS sets means it loaded that part of the configuration it
+has; ETS clears it when the project changes. So each part ETS marks loaded
+gets the digest of the imported configuration:
 
-Nothing is known for a project imported from ETS or older than this feature.
-Three ways to fill it, in order of trust:
+| ETS | state |
+|---|---|
+| `IndividualAddressLoaded` | `address` |
+| `ApplicationProgramLoaded` | `application` |
+| `CommunicationPartLoaded` | `tables` |
+| `ParametersLoaded` | `parameters` |
+| all of these and `MediumConfigLoaded` | `image` |
+| `LastDownload`, `SerialNumber` | `at`, `serial_number` |
 
-1. `knxcfg read <ia>`: when the device matches the project, record the
-   digests (`by: read-back`). Exact, needs the bus. `knxcfg read --all` does
-   every device.
-2. ETS's `LoadedImage`: once its layout is known, compare it with knxcfg's
-   image at import. Exact without the bus, but needs work: the layout has to
-   be understood first, for System B and System 7 (an ETS download in the VM
-   next to `knxcfg mem-read` of the same device would show it).
-3. ETS's flags: at import, a device with all `*Loaded` flags set and
-   `LastDownload` after `LastModified` gets the digests of knxcfg's image
-   (`by: ets-flags`). Cheap, but trusts ETS. In Haus it would have been wrong
-   for 1.2.36 (the flags came from the old copy and said "loaded 2026-09-02").
+The flags are only as good as the file: an ETS project checked in from an
+old copy rolls them back (above). `import --no-ets-flags` keeps knxcfg's own
+`state/` instead, for the devices still there with the same serial number;
+use it when re-importing a project knxcfg exported, since ETS knows nothing
+of knxcfg's downloads.
 
-Recommended: 1 now (it is small), 3 behind `import --loaded-from-ets`, 2 later.
+ETS's `LoadedImage` would be exact without the bus; its layout is not known
+yet, so it is not used.
 
-### 5. Edge cases
+## Git
 
-- **Device replaced:** `prog-ia --serial` with another serial number than
-  `loaded/` has drops the state. A device that answers with another serial
-  during a download too.
-- **Device removed:** `rm` removes it, and with it `loaded/<ia>.yaml`.
-- **Address changed:** `knxcfg assign <ia> <new-ia>` keeps the device's
-  configuration, so its state moves to `loaded/<new-ia>.yaml` with
-  `address: false`: only `prog-ia` is due, the application, parameters and
-  tables in the device are still right (the address table's slot for the
-  individual address is written as `00 00`, like ETS does, see
-  `knx_prod::tables`).
-- **knxcfg changes how it encodes:** every device affected shows as changed,
-  although the device would do the same. `status` says so when `by:` is an
-  older knxcfg, and `knxcfg loaded accept <ia>` (after a `read` that matches)
-  records the new digests without a download.
-- **Devices without an application** (power supplies) and devices without an
-  address have nothing to load; `status` skips them.
-- **Download state of the bus side** (couplers' filter tables depend on other
-  devices): covered by the digests, see above.
-
-### 6. Work
-
-1. `knx_ops::loaded`: digests from `Prepared`, read and write
-   `loaded/<ia>.yaml` through the store (a new file family next to
-   `devices/`, same lock and atomic writes).
-2. Record in `download::send` (CLI and rpc job) and in `prog-ia`; move it in
-   `assign`, drop it in `rm`.
-3. `knxcfg status`, `download --changed`.
-4. `read` records on a match; `loaded accept`.
-5. rpc `project.get` field, web UI badge.
-6. Tests: knx-sim (`docs/sim-plan.md`) can check that the digests recorded
-   after a simulated download equal those of a `read` of the simulated device.
-
-Steps 1 to 4 make it useful from the CLI; 5 and 6 follow.
-
-## Open questions
-
-1. Commit `loaded/` (proposed), or keep it per host and out of git?
-2. Seed from ETS's flags at import (`--loaded-from-ets`), or only by `read`?
-3. Name: `loaded/`, `state/` or `downloads/`?
-4. Should `download --send` refuse to load over a device whose serial number
-   differs from the recorded one (a swapped device), or only warn?
+`state/` is committed with the project, one file per device: another host
+sees what this one loaded, two hosts downloading different devices merge
+cleanly, and `git log state/` is the download history. A download records
+the commit it was made from, and whether the work tree had other changes.

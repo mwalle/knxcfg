@@ -148,8 +148,9 @@ number), and copies the catalog and hardware of its knxprod.
 ## Not imported
 
 - The values of refs that are not active, for a parameter with several refs.
-- What ETS keeps for itself: download state (`*Loaded`, `LoadedImage`,
-  `CheckSums`), security, timestamps, `Puid`s.
+- What ETS keeps for itself: `LoadedImage`, `CheckSums`, security,
+  timestamps, `Puid`s. Its `*Loaded` flags and `LastDownload` become
+  `state/` (`docs/download-tracking.md`) unless `--no-ets-flags`.
 
 ## Export
 

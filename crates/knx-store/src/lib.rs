@@ -34,6 +34,7 @@ use std::fs;
 use std::path::Path;
 
 mod lock;
+pub mod state;
 mod write;
 
 pub use lock::LOCK_FILE;

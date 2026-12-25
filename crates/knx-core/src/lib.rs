@@ -625,6 +625,57 @@ pub struct UnassignedDevice {
     pub serial_number: Option<String>,
 }
 
+/// What knxcfg knows is loaded in a device, stored in `state/<ia>.yaml`
+/// (`docs/download-tracking.md`). The digests are of what a download
+/// writes, so they show what the device would need now: compare them with
+/// the ones of the project's current download (`knx_ops::state`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DeviceState {
+    pub ia: IndividualAddress,
+    /// Where this comes from: `download`, `partial-download`, `read-back`,
+    /// `ets` (the import, from ETS's flags) or `prog-ia`.
+    pub source: String,
+    /// When, in UTC (`2026-12-25T14:02:11Z`).
+    pub at: String,
+    /// `knxcfg <version>`, or `ETS`.
+    pub by: String,
+    /// The project's git commit at the time, if it is a repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The project had changes that were not committed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
+    /// The device has its individual address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub address: bool,
+    /// The device's serial number, `<manufacturer>:<serial>` in hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+    /// A download stopped part way: nothing is known about the device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// The application program loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+    /// Digest of the complete download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Digest of the partial (parameters only) download, for applications
+    /// that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<String>,
+    /// Digest of the tables: group addresses, associations, group objects,
+    /// a coupler's filter table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<String>,
+}
+
+impl Default for IndividualAddress {
+    fn default() -> Self {
+        Self { area: 0, line: 0, device: 0 }
+    }
+}
+
 /// Whether a knxprod Hardware2ProgramRefId names an application program;
 /// hardware without one (power supplies, chokes) has a ref that stops at
 /// `_HP`.

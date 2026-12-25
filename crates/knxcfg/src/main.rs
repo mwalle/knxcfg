@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use knx_core::IndividualAddress;
 use knx_ops::project::{self, Store};
-use knx_ops::{device, download, exchange, products as product_store, readback};
+use knx_ops::{device, download, exchange, products as product_store, readback, state};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -192,11 +192,24 @@ enum Cmd {
         /// Replace the contents of a project that is not empty
         #[arg(long)]
         force: bool,
+        /// Do not take what is loaded in the devices (state/) from ETS's
+        /// download flags; keep the states of devices that are still there
+        #[arg(long)]
+        no_ets_flags: bool,
     },
     /// Build the download for a device and, with --send, load it
     Download {
         /// Individual address, e.g. 1.1.1
-        ia: String,
+        #[arg(required_unless_present = "changed")]
+        ia: Option<String>,
+        /// The devices `knxcfg status` lists instead of one: partial where
+        /// only parameters changed, full otherwise
+        #[arg(long, conflicts_with_all = ["ia", "frames", "partial", "knxprod"])]
+        changed: bool,
+        /// Load even into a device whose serial number is not the one the
+        /// project has (another device at the address)
+        #[arg(long)]
+        force: bool,
         /// knxprod file (defaults to the one recorded at `add` time)
         #[arg(long)]
         knxprod: Option<PathBuf>,
@@ -213,6 +226,9 @@ enum Cmd {
         #[arg(short, long)]
         interface: Option<PathBuf>,
     },
+    /// What the devices need: compare what is loaded (state/) with what the
+    /// project would load. Exit status 1 when anything is due
+    Status,
     /// List the hidraw devices; KNX USB interfaces are marked
     Interfaces,
     /// Read a device's descriptor (mask version) over the bus
@@ -413,14 +429,18 @@ fn main() -> Result<()> {
             signing_key.as_deref(),
             signing_dll.as_deref(),
         ),
-        Cmd::Import { file, force } => {
-            cmd_import(&resolve_project(project.as_deref())?, &file, force)
+        Cmd::Import { file, force, no_ets_flags } => {
+            cmd_import(&resolve_project(project.as_deref())?, &file, force, !no_ets_flags)
         }
-        Cmd::Download { ia, knxprod, frames, partial, send, interface } => {
+        Cmd::Download { ia, changed, force, knxprod, frames, partial, send, interface } => {
             let dir = resolve_project(project.as_deref())?;
             let send = send.then_some(interface.as_deref());
-            cmd_download(&dir, &ia, knxprod.as_deref(), frames, partial, send)
+            match ia {
+                Some(ia) if !changed => cmd_download(&dir, &ia, knxprod.as_deref(), frames, partial, send, force),
+                _ => cmd_download_changed(&dir, send, force),
+            }
         }
+        Cmd::Status => cmd_status(&resolve_project(project.as_deref())?),
         Cmd::Read { ia, save, knxprod, interface } => {
             let dir = resolve_project(project.as_deref())?;
             cmd_read(&dir, &ia, knxprod.as_deref(), interface.as_deref(), save)
@@ -428,6 +448,7 @@ fn main() -> Result<()> {
         Cmd::Interfaces => bus::cmd_interfaces(),
         Cmd::DeviceInfo { ia, interface } => bus::cmd_device_info(interface.as_deref(), &ia),
         Cmd::ProgIa { ia, serial, wait, interface } => bus::cmd_prog_ia(
+            resolve_project(project.as_deref()).ok().as_deref(),
             interface.as_deref(),
             &ia,
             serial.as_deref(),
@@ -511,8 +532,8 @@ fn cmd_knxprod_text(file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_import(dir: &Path, file: &Path, force: bool) -> Result<()> {
-    let imported = exchange::import(&Store::new(dir), file, force, &mut |p| {
+fn cmd_import(dir: &Path, file: &Path, force: bool, ets_flags: bool) -> Result<()> {
+    let imported = exchange::import(&Store::new(dir), file, force, ets_flags, &mut |p| {
         println!("Unpacked product data to {}", p.display())
     })?;
     println!(
@@ -532,10 +553,17 @@ fn cmd_import(dir: &Path, file: &Path, force: bool) -> Result<()> {
     if imported.unbuilt > 0 {
         println!("{} device(s) have no download image, see the warnings", imported.unbuilt);
     }
+    if ets_flags {
+        println!(
+            "Download state from ETS's flags: {} device(s) in {}/ (--no-ets-flags keeps knxcfg's own)",
+            imported.loaded_from_ets,
+            knx_store::state::STATE_DIR
+        );
+    }
     print_warnings(&imported.warnings);
     println!(
         "Not imported: values of parameters on refs that are not active, and data ETS \
-         keeps for itself (download state, checksums, security, timestamps)"
+         keeps for itself (checksums, loaded images, security, timestamps)"
     );
     Ok(())
 }
@@ -950,6 +978,7 @@ fn cmd_download(
     show_frames: bool,
     partial: bool,
     send: Option<Option<&Path>>,
+    force: bool,
 ) -> Result<()> {
     let ia: IndividualAddress = ia_str.parse().with_context(|| format!("invalid IA {ia_str}"))?;
     let project = knx_store::read(dir)?.project;
@@ -1028,10 +1057,99 @@ fn cmd_download(
         bail!("not sent: the image does not decode to the configuration");
     }
     prepared.device.mask()?;
+    let check = download::SerialCheck { expected: state::expected_serial(dir, &project, ia)?, force };
     println!("\nSending to {ia}:");
     let mut t = knx_ops::bus::open(interface)?;
-    download::send(&mut *t, &prepared, &mut |n, text| println!("{n:3} {text}"), &AtomicBool::new(false))?;
-    println!("{ia}: download complete");
+    download::send_and_record(dir, &mut *t, &prepared, &check, &mut |n, text| println!("{n:3} {text}"), &AtomicBool::new(false))?;
+    println!("{ia}: download complete, recorded in {}", knx_store::state::state_file(ia));
+    Ok(())
+}
+
+/// One line of `status`: what the device needs, and when it was loaded.
+fn status_line(d: &state::DeviceStatus) -> Option<String> {
+    let when = |s: &knx_core::DeviceState| {
+        let commit = s.commit.as_ref().map(|c| format!(" ({c}{})", if s.dirty { ", dirty" } else { "" })).unwrap_or_default();
+        format!("{} {}{commit}, {}", s.source, s.at, s.by)
+    };
+    let what = match &d.status {
+        Err(e) => format!("no download can be built: {e}"),
+        Ok(s) if s.up_to_date() => return None,
+        Ok(s) => {
+            let mut parts = Vec::new();
+            match s.download {
+                state::Needed::Nothing => {}
+                state::Needed::Partial => parts.push(format!("partial download ({})", s.reasons.join(", "))),
+                state::Needed::Full => parts.push(format!("full download ({})", s.reasons.join(", "))),
+            }
+            if !s.address && d.state.is_some() {
+                parts.push("address (prog-ia)".to_string());
+            }
+            parts.join(", ")
+        }
+    };
+    let last = d.state.as_ref().map(|s| format!("  [{}]", when(s))).unwrap_or_default();
+    Some(format!("{:<9} {what}{last}", d.ia.to_string()))
+}
+
+fn cmd_status(dir: &Path) -> Result<()> {
+    let project = knx_store::read(dir)?.project;
+    let devices = state::project_status(dir, &project)?;
+    let due: Vec<String> = devices.iter().filter_map(status_line).collect();
+    for line in &due {
+        println!("{line}");
+    }
+    println!("{} of {} device(s) up to date", devices.len() - due.len(), devices.len());
+    if !due.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_download_changed(dir: &Path, send: Option<Option<&Path>>, force: bool) -> Result<()> {
+    let project = knx_store::read(dir)?.project;
+    let due: Vec<_> = state::project_status(dir, &project)?
+        .into_iter()
+        .filter_map(|d| match &d.status {
+            Ok(s) if s.download != state::Needed::Nothing => Some((d.ia, s.download, s.reasons.join(", "))),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("warning: {}: no download can be built: {e}", d.ia);
+                None
+            }
+        })
+        .collect();
+    if due.is_empty() {
+        println!("Nothing to download");
+        return Ok(());
+    }
+    let Some(interface) = send else {
+        for (ia, kind, reasons) in &due {
+            println!("{:<9} {} ({reasons})", ia.to_string(), if *kind == state::Needed::Partial { "partial" } else { "full" });
+        }
+        println!("\n(dry run: not sent; --send loads them)");
+        return Ok(());
+    };
+    let mut t = knx_ops::bus::open(interface)?;
+    let mut failed = Vec::new();
+    for (ia, kind, reasons) in &due {
+        let partial = *kind == state::Needed::Partial;
+        println!("\n{ia}: {} download ({reasons})", if partial { "partial" } else { "full" });
+        let result = (|| -> Result<()> {
+            let prepared = download::prepare(dir, &project, *ia, None, partial)?;
+            let check = download::SerialCheck { expected: state::expected_serial(dir, &project, *ia)?, force };
+            download::send_and_record(dir, &mut *t, &prepared, &check, &mut |n, text| println!("{n:3} {text}"), &AtomicBool::new(false))
+        })();
+        match result {
+            Ok(()) => println!("{ia}: download complete"),
+            Err(e) => {
+                eprintln!("error: {ia}: {e:#}");
+                failed.push(ia.to_string());
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!("not loaded: {}", failed.join(", "));
+    }
     Ok(())
 }
 
@@ -1050,9 +1168,14 @@ fn cmd_read(dir: &Path, ia_str: &str, knxprod_override: Option<&Path>, interface
     if !read.without_memory.is_empty() {
         println!("Not in the device, taken from the project: {}", read.without_memory.join(", "));
     }
+    let record = || -> Result<()> {
+        state::record_read_back_now(dir, ia)?;
+        println!("Recorded in {}", knx_store::state::state_file(ia));
+        Ok(())
+    };
     if read.matches() {
         println!("{ia}: the device matches the project");
-        return Ok(());
+        return record();
     }
     println!("{ia}: the device differs from the project");
     for line in read.diff() {
@@ -1061,6 +1184,7 @@ fn cmd_read(dir: &Path, ia_str: &str, knxprod_override: Option<&Path>, interface
     if save {
         project::replace_device(&project::store_for_device(dir, &snapshot, ia), read.device)?;
         println!("Saved what was read to devices/{ia}.yaml");
+        return record();
     }
     Ok(())
 }
