@@ -118,9 +118,9 @@ fn project() -> Project {
 }
 
 fn resolve(file: &ProjectFile, dir: &Path, h2p: &str) -> anyhow::Result<ResolvedProduct> {
-    let dest = dir.join("M-0083.knxprod");
+    let dest = dir.join(format!("{h2p}.knxprod"));
     if !dest.is_file() {
-        file.extract_product("M-0083", &dest)?;
+        file.extract_product("M-0083", &[h2p.to_string()].into(), &dest)?;
     }
     let kp = knx_prod::KnxProd::open(&dest)?;
     let application = kp.application_program(h2p)?;

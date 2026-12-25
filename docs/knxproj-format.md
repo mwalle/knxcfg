@@ -21,7 +21,10 @@ knx_master.xml
 - The product data is the same layout as a knxprod, but may cover several
   manufacturers and applications no device uses any more (`in16-tests` carries
   `M-0004` without any device of it). A knxprod holds one manufacturer, so the
-  import writes `vendor/<file>-<manufacturer>.knxprod` per manufacturer it needs.
+  import writes `vendor/<file>-<manufacturer>.knxprod` per manufacturer it needs,
+  with only the application programs the store does not provide yet (the
+  catalog, hardware, baggages and `knx_master.xml` whole). An existing file of
+  that name is kept, the new one gets `-2`, `-3`, ….
 - Files start with a byte order mark.
 
 ## Installation

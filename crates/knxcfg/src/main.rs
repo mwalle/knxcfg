@@ -44,6 +44,9 @@ enum Cmd {
         #[arg(long)]
         global: bool,
     },
+    /// Print a knxprod as text for `git diff` (diff.knxprod.textconv):
+    /// products, their applications and the archive's files with CRC-32
+    KnxprodText { file: PathBuf },
     /// List products (whole product store, or a single knxprod file)
     Catalog {
         /// Optional knxprod file; omit to list the whole product store
@@ -290,8 +293,16 @@ fn main() -> Result<()> {
                 let dir = resolve_project(project.as_deref())?;
                 product_store::vendor_dir(&dir)
             };
-            product_store::import_files(&files, &dest, &mut |p| println!("Imported {}", p.display()))
+            product_store::import_files(&files, &dest, &mut |r| match r {
+                product_store::Imported::Copied(p) => println!("Imported {}", p.display()),
+                product_store::Imported::AlreadyProvided(f, by) => println!(
+                    "Skipped {}: its applications are already provided by {}",
+                    f.display(),
+                    by.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                ),
+            })
         }
+        Cmd::KnxprodText { file } => cmd_knxprod_text(&file),
         Cmd::Catalog { file } => {
             let project_dir = discover_project(project.as_deref());
             cmd_catalog(file.as_deref(), project_dir.as_deref())
@@ -448,6 +459,28 @@ fn cmd_init(dir: &PathBuf) -> Result<()> {
     }
     knx_store::init(dir, &knx_core::Project::default())?;
     println!("Created empty project in {}", dir.display());
+    println!("To see knxprod changes in `git diff`: git config diff.knxprod.textconv 'knxcfg knxprod-text'");
+    Ok(())
+}
+
+fn cmd_knxprod_text(file: &Path) -> Result<()> {
+    let kp = knx_prod::KnxProd::open(file).with_context(|| format!("reading {}", file.display()))?;
+    let mut out = String::new();
+    use std::fmt::Write as _;
+    writeln!(out, "Manufacturer: {}", kp.manufacturer_id)?;
+    writeln!(out, "Products:")?;
+    for p in &kp.products {
+        writeln!(out, "  {}  {}", p.number, p.name)?;
+        if let Some(h2p) = &p.hardware2program_ref_id {
+            let app = kp.application_id(h2p).unwrap_or("(application not included)");
+            writeln!(out, "    {h2p} -> {app}")?;
+        }
+    }
+    writeln!(out, "Files:")?;
+    for e in kp.entries()? {
+        writeln!(out, "  {:08x} {:>9}  {}", e.crc32, e.size, e.name)?;
+    }
+    print!("{out}");
     Ok(())
 }
 

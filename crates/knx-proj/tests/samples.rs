@@ -24,7 +24,7 @@ fn import(sample: &str) -> Option<Imported> {
 fn resolve(file: &ProjectFile, dir: &std::path::Path, h2p: &str) -> Result<ResolvedProduct> {
     let manufacturer = h2p.split('_').next().ok_or_else(|| anyhow!("bad h2p {h2p}"))?;
     let dest = dir.join(format!("{manufacturer}.knxprod"));
-    file.extract_product(manufacturer, &dest)?;
+    file.extract_product(manufacturer, &[h2p.to_string()].into(), &dest)?;
     let kp = knx_prod::KnxProd::open(&dest)?;
     let application = kp.application_program(h2p)?;
     let table_format = kp.table_format(&application).map_err(|e| format!("{e:#}"));

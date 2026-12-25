@@ -455,20 +455,46 @@ impl ProjectFile {
 
     /// Write the product data embedded for `manufacturer` (`M-0083`) as a
     /// `.knxprod` file. A knxprod holds one manufacturer, a project can hold
-    /// several. The output does not depend on when it is written, so importing
-    /// again leaves the file unchanged.
-    pub fn extract_product(&self, manufacturer: &str, dest: &Path) -> Result<()> {
+    /// several. Of the application programs only those of `h2ps` are copied,
+    /// so files written by several imports do not provide the same
+    /// applications; `Catalog.xml`, `Hardware.xml`, the baggages and
+    /// `knx_master.xml` are copied whole. The output does not depend on when
+    /// it is written, so importing again leaves the file unchanged.
+    pub fn extract_product(&self, manufacturer: &str, h2ps: &BTreeSet<String>, dest: &Path) -> Result<()> {
         let mut archive = open_archive(&self.path)?;
         let dir = format!("{manufacturer}/");
+        if archive.index_for_name(&format!("{dir}Catalog.xml")).is_none() {
+            bail!("{} has no product data for {manufacturer}", self.path.display());
+        }
+        let hardware = String::from_utf8(read_entry(&mut archive, &format!("{dir}Hardware.xml"))?)
+            .context("Hardware.xml is not UTF-8")?;
+        let applications = knx_prod::hardware::applications(&hardware)?;
+        let mut apps = BTreeSet::new();
+        for h2p in h2ps {
+            let app = applications
+                .get(h2p)
+                .ok_or_else(|| anyhow::anyhow!("{} has no application program for {h2p}", self.path.display()))?;
+            if archive.index_for_name(&format!("{dir}{app}.xml")).is_none() {
+                bail!("{} does not hold {app}, the application program of {h2p}", self.path.display());
+            }
+            apps.insert(app.clone());
+        }
+        // Application programs and the files that belong to one are named
+        // after its id: `M-0083_A-00B6-32-9642.xml`.
+        let app_prefix = format!("{dir}{manufacturer}_A-");
+        let wanted = |n: &str| {
+            if !n.starts_with(&app_prefix) {
+                return true;
+            }
+            let base = &n[dir.len()..];
+            apps.iter().any(|a| base.strip_prefix(a.as_str()).is_some_and(|rest| rest.starts_with('.')))
+        };
         let mut names: Vec<String> = archive
             .file_names()
-            .filter(|n| (n.starts_with(&dir) && !n.ends_with('/')) || *n == "knx_master.xml")
+            .filter(|n| (n.starts_with(&dir) && !n.ends_with('/') && wanted(n)) || *n == "knx_master.xml")
             .map(str::to_owned)
             .collect();
         names.sort();
-        if !names.iter().any(|n| n.ends_with("/Catalog.xml")) {
-            bail!("{} has no product data for {manufacturer}", self.path.display());
-        }
 
         let file = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
         let mut out = zip::ZipWriter::new(file);

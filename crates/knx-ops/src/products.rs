@@ -47,14 +47,45 @@ pub fn record_path(project: &Path, file: &Path) -> String {
     abs.to_string_lossy().into_owned()
 }
 
+/// What [`import_files`] did with a file.
+pub enum Imported<'a> {
+    /// Copied to this path.
+    Copied(&'a Path),
+    /// Not copied: the store already provides every application of the file,
+    /// with these files.
+    AlreadyProvided(&'a Path, &'a [PathBuf]),
+}
+
 /// Copy knxprod files into a store directory (global or project vendor).
-/// `imported` gets each file's new path once it is copied.
-pub fn import_files(files: &[PathBuf], dest: &Path, imported: &mut dyn FnMut(&Path)) -> Result<()> {
+/// A file is skipped when the store's files already provide all of its
+/// applications, so importing a product twice or importing one that an ETS
+/// project import already unpacked does not add a duplicate. `imported` is
+/// told about each file.
+pub fn import_files(files: &[PathBuf], dest: &Path, imported: &mut dyn FnMut(Imported)) -> Result<()> {
     std::fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
     for f in files {
         let name = f
             .file_name()
             .ok_or_else(|| anyhow!("{} has no file name", f.display()))?;
+        let kp = open(f)?;
+        let provided = kp.provided();
+        if provided.is_empty() {
+            bail!("{} provides no application program", f.display());
+        }
+        let mut by = Vec::new();
+        let mut missing = provided.clone();
+        for existing in knxprod_files(dest)? {
+            let other = open(&existing)?;
+            let before = missing.len();
+            missing.retain(|h2p| !(other.provides(h2p) && other.application_id(h2p) == kp.application_id(h2p)));
+            if missing.len() < before {
+                by.push(existing);
+            }
+        }
+        if missing.is_empty() {
+            imported(Imported::AlreadyProvided(f, &by));
+            continue;
+        }
         let dst = dest.join(name);
         if dst.exists() {
             bail!(
@@ -64,7 +95,7 @@ pub fn import_files(files: &[PathBuf], dest: &Path, imported: &mut dyn FnMut(&Pa
         }
         std::fs::copy(f, &dst)
             .with_context(|| format!("copying {} to {}", f.display(), dst.display()))?;
-        imported(&dst);
+        imported(Imported::Copied(&dst));
     }
     Ok(())
 }
@@ -139,32 +170,41 @@ pub fn knxprod_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Search a directory for a knxprod file that provides `h2p`.
+/// Search a directory for a knxprod file that provides `h2p`. Several files
+/// may provide it with the same application program (a manufacturer's
+/// knxprod and the product data of an ETS project, say): then the first one
+/// by name is taken. Only different application programs for one `h2p` are
+/// ambiguous.
 fn find_in_dir(dir: &Path, h2p: &str) -> Result<Option<PathBuf>> {
-    let mut matches = Vec::new();
+    let mut matches: Vec<(PathBuf, String)> = Vec::new();
     for f in knxprod_files(dir)? {
-        if provides(&f, h2p)? {
-            matches.push(f);
+        let kp = open(&f)?;
+        if kp.provides(h2p) {
+            let app = kp.application_id(h2p).unwrap_or_default().to_string();
+            matches.push((f, app));
         }
     }
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(matches.into_iter().next()),
-        n => bail!(
-            "{h2p} is provided by {n} knxprod files in {}; \
+    let Some((first, app)) = matches.first() else { return Ok(None) };
+    let differing: Vec<String> = matches
+        .iter()
+        .filter(|(_, a)| a != app)
+        .map(|(f, a)| format!("{} ({a})", f.display()))
+        .collect();
+    if !differing.is_empty() {
+        bail!(
+            "{h2p} resolves to different application programs: {} ({app}), {}; \
              disambiguate with --knxprod <file>",
-            dir.display()
-        ),
+            first.display(),
+            differing.join(", ")
+        );
     }
+    Ok(Some(first.clone()))
 }
 
-/// Whether a knxprod file's catalog contains the given Hardware2ProgramRefId.
+/// Whether a knxprod file provides the given Hardware2ProgramRefId: its
+/// catalog lists it and it holds the application program.
 fn provides(path: &Path, h2p: &str) -> Result<bool> {
-    let kp = open(path)?;
-    Ok(kp
-        .products
-        .iter()
-        .any(|p| p.hardware2program_ref_id.as_deref() == Some(h2p)))
+    Ok(open(path)?.provides(h2p))
 }
 
 /// A knxprod file, parsed once per process and kept while the file is
@@ -210,4 +250,57 @@ fn cache_key(path: &Path) -> Result<CacheKey> {
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Ok((path, meta.len(), meta.modified().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Option<PathBuf> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../refs/knxprod/MDT_KP_BE_02_Universal_Interface_V32a.knxprod");
+        if p.is_file() {
+            Some(p)
+        } else {
+            eprintln!("skipping: {} not found", p.display());
+            None
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("knx-ops-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn import_skips_a_knxprod_the_store_already_provides() {
+        let Some(src) = sample() else { return };
+        let dir = temp_dir("import-dup");
+        let mut log = Vec::new();
+        let mut record = |r: Imported| {
+            log.push(match r {
+                Imported::Copied(_) => "copied".to_string(),
+                Imported::AlreadyProvided(_, by) => format!("skipped ({})", by.len()),
+            })
+        };
+        import_files(&[src.clone()], &dir, &mut record).unwrap();
+        import_files(&[src], &dir, &mut record).unwrap();
+        assert_eq!(log, ["copied", "skipped (1)"]);
+        assert_eq!(knxprod_files(&dir).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_with_the_same_application_are_not_ambiguous() {
+        let Some(src) = sample() else { return };
+        let dir = temp_dir("same-app");
+        std::fs::copy(&src, dir.join("a.knxprod")).unwrap();
+        std::fs::copy(&src, dir.join("b.knxprod")).unwrap();
+        let found = find_in_dir(&dir, "M-0083_H-182-0_HP-00B6-32-9642").unwrap();
+        assert_eq!(found, Some(dir.join("a.knxprod")));
+        assert_eq!(find_in_dir(&dir, "M-0083_H-999-0_HP-0000-00-0000").unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

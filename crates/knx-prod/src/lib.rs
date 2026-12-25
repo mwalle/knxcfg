@@ -18,12 +18,13 @@ mod catalog;
 pub mod device_image;
 mod dynamic;
 pub mod eval;
-mod hardware;
+pub mod hardware;
 mod master;
 pub mod memory;
 pub mod tables;
 
 use anyhow::{anyhow, Context, Result};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -72,7 +73,19 @@ pub struct Product {
 pub struct KnxProd {
     pub manufacturer_id: String,
     pub products: Vec<Product>,
+    /// `Hardware2Program` id → application program id, for the applications
+    /// the archive holds (ETS trims a project's product data, so its
+    /// `Catalog.xml` and `Hardware.xml` can name applications it left out).
+    applications: BTreeMap<String, String>,
     path: PathBuf,
+}
+
+/// A file in a knxprod archive, as the ZIP directory describes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub size: u64,
+    pub crc32: u32,
 }
 
 impl KnxProd {
@@ -93,11 +106,56 @@ impl KnxProd {
         let catalog_xml = read_entry(&mut archive, &catalog_name)?;
 
         let (manufacturer_id, products) = catalog::parse_catalog(&catalog_xml)?;
+        let hardware_name = format!("{manufacturer_id}/Hardware.xml");
+        let mut applications = match archive.index_for_name(&hardware_name) {
+            Some(_) => hardware::applications(&read_entry_str(&mut archive, &hardware_name)?)?,
+            None => BTreeMap::new(),
+        };
+        applications.retain(|_, app| archive.index_for_name(&format!("{manufacturer_id}/{app}.xml")).is_some());
         Ok(Self {
             manufacturer_id,
             products,
+            applications,
             path,
         })
+    }
+
+    /// The id of the application program `h2p` resolves to, if the archive
+    /// holds it.
+    pub fn application_id(&self, h2p: &str) -> Option<&str> {
+        self.applications.get(h2p).map(String::as_str)
+    }
+
+    /// Whether the catalog lists `h2p` and the archive holds its application
+    /// program.
+    pub fn provides(&self, h2p: &str) -> bool {
+        self.application_id(h2p).is_some()
+            && self.products.iter().any(|p| p.hardware2program_ref_id.as_deref() == Some(h2p))
+    }
+
+    /// The `Hardware2ProgramRefId`s the knxprod provides (see [`Self::provides`]).
+    pub fn provided(&self) -> std::collections::BTreeSet<&str> {
+        self.products
+            .iter()
+            .filter_map(|p| p.hardware2program_ref_id.as_deref())
+            .filter(|h2p| self.applications.contains_key(*h2p))
+            .collect()
+    }
+
+    /// The files in the archive, sorted by name, without directories.
+    pub fn entries(&self) -> Result<Vec<Entry>> {
+        let file =
+            std::fs::File::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
+        let mut archive = zip::ZipArchive::new(file).context("reading knxprod ZIP")?;
+        let mut out = Vec::new();
+        for i in 0..archive.len() {
+            let e = archive.by_index_raw(i)?;
+            if !e.is_dir() {
+                out.push(Entry { name: e.name().to_string(), size: e.size(), crc32: e.crc32() });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 
     /// Resolve a `Hardware2ProgramRefId` (from the catalog) to the full

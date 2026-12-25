@@ -68,6 +68,17 @@ pub(crate) fn resolve_application_program(xml: &str, h2p_ref: &str) -> Result<St
     Err(anyhow!("no application program for Hardware2Program {h2p_ref}"))
 }
 
+/// Every `Hardware2Program` in `Hardware.xml` with its application program
+/// ref id.
+pub fn applications(xml: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let doc: HardwareDoc = quick_xml::de::from_str(xml).map_err(|e| anyhow!("Hardware.xml: {e}"))?;
+    let root = doc.manufacturer_data.manufacturer.hardware;
+    Ok(flatten_hardware2programs(root.as_ref())
+        .into_iter()
+        .filter_map(|h| Some((h.id.clone(), h.application_program_ref.as_ref()?.ref_id.clone())))
+        .collect())
+}
+
 fn flatten_hardware2programs(hardware: Option<&Hardware>) -> Vec<&Hardware2Program> {
     let mut out = Vec::new();
     if let Some(h) = hardware {

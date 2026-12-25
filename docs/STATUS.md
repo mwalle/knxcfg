@@ -117,8 +117,9 @@ D14 product store: project `vendor/` (default) + global
 ```
 knxcfg init <dir>
 knxcfg list
-knxcfg import-product <file...> [--global]    # copy knxprod into vendor/ (default) or global store
+knxcfg import-product <file...> [--global]    # copy knxprod into vendor/ (default) or global store; skips one that adds no application
 knxcfg catalog [<file>]                        # list store products (or one file)
+knxcfg knxprod-text <file>                     # a knxprod as text, for git's diff.knxprod.textconv
 knxcfg group-add <ga> [--name N] [--dpt D]     group-rm <ga> [--force]
 knxcfg add <h2p> <ia> [--name N] [--knxprod F] rm <ia>
 knxcfg link <ia> <object> <ga> [--send]        unlink <ia> <object> <ga>
@@ -145,7 +146,14 @@ ATTRS{idVendor}=="<vid>", TAG+="uaccess"`) gives the logged-in user access.
 knxprod files are resolved by h2p: `--knxprod` override → the path recorded at
 `add` time (D13; relative to the project when the file is inside it) →
 project `vendor/` → global store (`$XDG_DATA_HOME/knxcfg/knxprod`, default
-`~/.local/share/knxcfg/knxprod`). `add` auto-creates Area/Line from the IA.
+`~/.local/share/knxcfg/knxprod`). A file provides an h2p when its catalog lists
+it and the archive holds its application program. Several files in one store
+may provide an h2p with the same application (the first by name is used); only
+different applications for one h2p are ambiguous. `init` writes a
+`.gitattributes` with `*.knxprod -text -merge diff=knxprod`; with
+`git config diff.knxprod.textconv 'knxcfg knxprod-text'` in the clone,
+`git diff` and `git log -p` show a knxprod's products, applications and files
+(CRC-32, size). `add` auto-creates Area/Line from the IA.
 `link` checks that the object exists, the GA is in `groups.yaml` and is not
 `0/0/0`, and warns on a DPT mismatch or an inactive object.
 

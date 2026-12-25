@@ -41,21 +41,30 @@ pub fn import(store: &Store, file: &Path, force: bool, unpacked: &mut dyn FnMut(
     let proj = knx_proj::ProjectFile::open(file)?;
 
     // Unpack what the product store does not have before converting, so the
-    // recorded paths and later commands find the same files.
+    // recorded paths and later commands find the same files. Only the missing
+    // applications are unpacked, and an earlier import's file is never
+    // replaced: devices may have recorded it.
     let vendor = products::vendor_dir(dir);
-    let mut extracted = std::collections::BTreeSet::new();
+    let mut missing: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
     for h2p in proj.hardware_refs() {
-        if products::find(&h2p, Some(dir))?.is_some() {
-            continue;
+        if products::find(&h2p, Some(dir))?.is_none() {
+            let manufacturer = h2p.split('_').next().unwrap_or_default().to_string();
+            missing.entry(manufacturer).or_default().insert(h2p);
         }
-        let manufacturer = h2p.split('_').next().unwrap_or_default().to_string();
-        if !extracted.insert(manufacturer.clone()) {
-            continue;
-        }
+    }
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    for (manufacturer, h2ps) in &missing {
         std::fs::create_dir_all(&vendor)?;
-        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-        let dest = vendor.join(format!("{stem}-{manufacturer}.knxprod"));
-        proj.extract_product(&manufacturer, &dest).with_context(|| format!("no knxprod in the store provides {h2p}"))?;
+        let dest = (1..)
+            .map(|n| match n {
+                1 => vendor.join(format!("{stem}-{manufacturer}.knxprod")),
+                n => vendor.join(format!("{stem}-{manufacturer}-{n}.knxprod")),
+            })
+            .find(|p| !p.exists())
+            .expect("a free file name");
+        proj.extract_product(manufacturer, h2ps, &dest).with_context(|| {
+            format!("no knxprod in the store provides {}", h2ps.iter().cloned().collect::<Vec<_>>().join(", "))
+        })?;
         unpacked(&dest);
     }
 

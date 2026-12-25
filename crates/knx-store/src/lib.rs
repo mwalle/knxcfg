@@ -141,6 +141,11 @@ pub fn modify_checked<T>(
 
 /// Create a project in `dir` (made if needed): its files, and a
 /// `.gitignore` that keeps the lock file out of git.
+/// `.gitattributes` of a new project: knxprod files are ZIP archives that git
+/// must neither convert nor merge; `git diff` shows them as text once
+/// `diff.knxprod.textconv` is set to `knxcfg knxprod-text`.
+pub const GITATTRIBUTES: &str = "*.knxprod -text -merge diff=knxprod\n";
+
 pub fn init(dir: &Path, project: &Project) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let _lock = ProjectLock::acquire(dir, Mode::Exclusive)?;
@@ -150,6 +155,10 @@ pub fn init(dir: &Path, project: &Project) -> Result<()> {
     let gitignore = dir.join(".gitignore");
     if !gitignore.exists() {
         write::write_if_changed(&gitignore, &format!("{LOCK_FILE}\n"), None)?;
+    }
+    let gitattributes = dir.join(".gitattributes");
+    if !gitattributes.exists() {
+        write::write_if_changed(&gitattributes, GITATTRIBUTES, None)?;
     }
     store(dir, &BTreeMap::new(), &render(project)?)?;
     Ok(())
